@@ -1,0 +1,15 @@
+{
+  "N": 9282,
+  "T": 200,
+  "C": 16,
+  "SAMPLE_RATE_LIST": [
+    200,
+    100,
+    50
+  ],
+  "OVERLAP": 100,
+  "STEP": 100,
+  "X_path": "Processed\\L200\\APAVA\\X.dat",
+  "y_path": "Processed\\L200\\APAVA\\y.dat",
+  "FILTER": "0.5-45 Hz band-pass + 50/60 Hz notch (eeg_import._filter), applied per 5 s epoch"
+}

@@ -1,0 +1,21 @@
+Model Setting: nh4_el4_dm128_df256_seed41  
+Sample-level results: 
+Validation results --- Accuracy: 0.68335, Precision: 0.67330, Recall: 0.67225, Specificity: 0.67225, F1: 0.67273, AUROC: 0.74075, AUPRC: 0.71569
+Test results --- Accuracy: 0.69542, Precision: 0.69218, Recall: 0.69850 Specificity: 0.69850, F1: 0.69165, AUROC: 0.74126, AUPRC: 0.69860
+Subject-level results after majority voting: 
+Validation results --- Accuracy: 0.75000, Precision: 0.83333, Recall: 0.75000, Specificity: 0.75000, F1: 0.73333, AUROC: 0.75000, AUPRC: 0.66667
+Test results --- Accuracy: 1.00000, Precision: 1.00000, Recall: 1.00000 Specificity: 1.00000, F1: 1.00000, AUROC: 1.00000, AUPRC: 1.00000
+
+Training Datasets: APAVA
+Test Datasets: APAVA
+Model_id: S-APAVA-Run; Model: LEADv2; Total Params: 1202050
+Average and std of validation and testing results over 1 runs
+Sample-level results: 
+Validation results --- Accuracy: 68.33+-0.00%, Precision: 67.33+-0.00%, Recall: 67.22+-0.00%, Specificity: 67.22+-0.00%, F1: 67.27+-0.00%, AUROC: 74.07+-0.00%, AUPRC: 71.57+-0.00%
+Test results --- Accuracy: 69.54+-0.00%, Precision: 69.22+-0.00%, Recall: 69.85+-0.00%, Specificity: 69.85+-0.00%, F1: 69.17+-0.00%, AUROC: 74.13+-0.00%, AUPRC: 69.86+-0.00%
+Subject-level results after majority voting: 
+Validation results --- Accuracy: 75.00+-0.00%, Precision: 83.33+-0.00%, Recall: 75.00+-0.00%, Specificity: 75.00+-0.00%, F1: 73.33+-0.00%, AUROC: 75.00+-0.00%, AUPRC: 66.67+-0.00%
+Test results --- Accuracy: 100.00+-0.00%, Precision: 100.00+-0.00%, Recall: 100.00+-0.00%, Specificity: 100.00+-0.00%, F1: 100.00+-0.00%, AUROC: 100.00+-0.00%, AUPRC: 100.00+-0.00%
+
+
+

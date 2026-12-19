@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+.venv/
+venv/
+
+# Local data created by the app on first start: database, secret keys, uploads (never publish)
+instance/
+feedback/
+
+# X.dat is rebuilt from X.dat.part1-3 by prepare_data.py
+dataset/L200/APAVA/X.dat
+dataset/L200/APAVA/X.dat.tmp
+
+# Editors and OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

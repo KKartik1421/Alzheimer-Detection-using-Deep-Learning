@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>{{ page_title }} | alzheimer dectection · EEG Diagnostic Platform</title>
+
+  <!-- Google Fonts: Inter + JetBrains Mono -->
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
+
+  <!-- Tailwind CSS via CDN -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = {
+      theme: {
+        extend: {
+          fontFamily: {
+            sans: ['Inter', 'sans-serif'],
+            mono: ['JetBrains Mono', 'monospace'],
+          },
+          colors: {
+            cyan: {
+              400: '#00f0ff',
+              500: '#00d0e0',
+            }
+          }
+        }
+      }
+    }
+  </script>
+
+  <!-- React 18, ReactDOM, and Babel Standalone (pinned to v7: v8 emits ES module imports) -->
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone@7/babel.min.js"></script>
+
+  <link rel="stylesheet" href="/static/style.css?v=20260921_5">
+
+  <style>
+    /* Liquid Glass Effect */
+    .liquid-glass {
+      background: rgba(255, 255, 255, 0.01) !important;
+      background-blend-mode: luminosity !important;
+      -webkit-backdrop-filter: blur(4px) !important;
+      backdrop-filter: blur(4px) !important;
+      border: none !important;
+      box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.1) !important;
+      position: relative !important;
+      overflow: hidden !important;
+    }
+
+    .liquid-glass::before {
+      content: '';
+      position: absolute;
+      inset: 0;
+      border-radius: inherit;
+      padding: 1.4px;
+      background: linear-gradient(
+        180deg,
+        rgba(255, 255, 255, 0.45) 0%,
+        rgba(255, 255, 255, 0.15) 20%,
+        transparent 40%,
+        transparent 60%,
+        rgba(255, 255, 255, 0.15) 80%,
+        rgba(255, 255, 255, 0.45) 100%
+      );
+      -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+      -webkit-mask-composite: xor;
+      mask-composite: exclude;
+      pointer-events: none;
+    }
+
+    /* Allow selecting and copying text inside the content pages */
+    .site-content { user-select: text; }
+  </style>
+</head>
+<body class="bg-black text-white font-sans overflow-x-hidden min-h-screen select-none">
+  <div id="root"></div>
+
+  <script>
+    // Tells the server the app is open and in use (for the developer's activity view)
+    (function () {
+      function beat() { if (document.visibilityState === 'visible') fetch('/api/auth/heartbeat', { method: 'POST' }).catch(function () {}); }
+      setInterval(beat, 60000);
+      document.addEventListener('visibilitychange', beat);
+    })();
+  </script>
+  <script>window.SITE_PAGE = "{{ page }}";</script>
+  <!-- Shared shell (background video, navigation, footer), then this page's content -->
+  <script type="text/babel" data-presets="react" src="/static/site/shell.jsx?v=20261211_2"></script>
+  {% for script in scripts %}
+  <script type="text/babel" data-presets="react" src="/static/site/{{ script }}.jsx?v=20261211_2"></script>
+  {% endfor %}
+</body>
+</html>
