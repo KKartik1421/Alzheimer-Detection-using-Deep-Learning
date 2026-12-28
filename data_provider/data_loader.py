@@ -16,6 +16,7 @@ from data_provider.dataset_loader.adftd_loader import ADFTDLoader
 from data_provider.dataset_loader.cnbpm_loader import CNBPMLoader
 from data_provider.dataset_loader.cognision_rs_loader import CognisionRSLoader
 from data_provider.dataset_loader.apava_loader import APAVALoader
+from data_provider.dataset_loader.custom_loader import CustomLoader
 from data_provider.dataset_loader.adfsu_loader import ADFSULoader
 from data_provider.dataset_loader.adsz_loader import ADSZLoader
 
@@ -97,10 +98,8 @@ class MultiDatasetsLoader(Dataset):
         global_ids_range = 1  # running offset to avoid duplicate subject IDs
 
         for i, data in enumerate(data_folder_list):
-            if data not in data_folder_dict.keys():
-                raise ValueError("Data not matched, please check data_folder_dict keys.")
             print("Start loading data from dataset: ", data)
-            Data = data_folder_dict[data]
+            Data = data_folder_dict.get(data, CustomLoader)  # any other folder holds a user's own dataset
             ds = Data(
                 root_path=os.path.join(args.root_path, data),
                 args=args,

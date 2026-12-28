@@ -16,7 +16,8 @@ steps the training data went through:
      "EEG Fp1-REF", "FP1-A1", "Fp1-LE" all become Fp1, and the old 10-20 names
      T3/T4/T5/T6 become T7/T8/P7/P8.
   3. Convert to microvolts.
-  4. Band-pass filter 0.5-45 Hz and remove 50/60 Hz mains hum.
+  4. Band-pass filter 0.5-45 Hz and remove 50/60 Hz mains hum. A table (CSV, ...)
+     is filtered only when it still contains that noise; a clean one is left as it is.
   5. Resample to 200 Hz.
 The analysis step then cuts the signal into 1-second (200-sample) clips,
 drops clips with movement/electrode artefacts and asks the model about each.
@@ -24,6 +25,7 @@ drops clips with movement/electrode artefacts and asks the model about each.
 import io
 import json
 import os
+import re
 import tempfile
 import zipfile
 from fractions import Fraction
@@ -54,6 +56,11 @@ FORMAT_NAMES = {
     '.vhdr': 'BrainVision', '.set': 'EEGLAB', '.cnt': 'Neuroscan CNT', '.fif': 'FIF (MNE / Elekta)',
     '.csv': 'CSV table', '.tsv': 'TSV table', '.txt': 'Text (ASCII) export', '.json': 'JSON', '.npy': 'NumPy array',
 }
+
+
+# Share of power above 47 Hz that marks a table as unfiltered
+NOISE_SHARE = 0.05
+_TIME_COLUMN = re.compile(r'(time|times|t|timestamp|sec|secs|second|seconds|ms|msec|milliseconds)([\s_(\[.:-].*)?')
 
 
 class EEGImportError(ValueError):
@@ -144,6 +151,28 @@ def _filter(data, fs):
     return data, steps
 
 
+def _needs_filter(data, fs):
+    """Does this table still hold drift or mains hum, which the training data does not?"""
+    if len(data) < fs * 3:
+        return False
+    f, psd = signal.welch(data, fs=fs, nperseg=int(fs * 2), axis=0)
+    total = psd[f > 0].sum(axis=0)
+    noise = psd[(f > 47)].sum(axis=0)
+    share = noise[total > 0] / total[total > 0]
+    return bool(share.size and np.median(share) > NOISE_SHARE)
+
+
+def _check_signal(data, info):
+    """Refuse recordings without a brain signal: the model would still answer."""
+    flat = [c for c, s in zip(MODEL_CHANNELS, data.std(axis=0)) if s < 1e-12]
+    if len(flat) > len(MODEL_CHANNELS) // 2:
+        raise EEGImportError(f'No EEG signal found: {len(flat)} of the 16 electrodes are completely flat. '
+                             'Check that the right file was exported.')
+    if flat:
+        info['warnings'].append(f'Flat electrode{"s" if len(flat) > 1 else ""} (no signal): {", ".join(flat)}. '
+                                'The result is less reliable.')
+
+
 def _resample(data, fs):
     if abs(fs - TARGET_FS) < 1e-6:
         return data
@@ -161,6 +190,10 @@ def _read_with_mne(path):
         raw = mne.io.read_raw(path, preload=True, verbose='ERROR')
     except Exception as e:  # vendor readers raise many different types
         raise EEGImportError(f'Could not read this EEG file ({type(e).__name__}: {e}).')
+    # A header may name its data file; it must be one that was uploaded
+    folder = os.path.realpath(os.path.dirname(path))
+    if any(f and os.path.dirname(os.path.realpath(str(f))) != folder for f in raw.filenames):
+        raise EEGImportError('This recording points to a data file outside the upload. Put all its files in one .zip.')
     data = raw.get_data().T  # (T, C), EEG channels in volts
     return data, float(raw.info['sfreq']), list(raw.ch_names)
 
@@ -220,20 +253,40 @@ def _read_table(ext, data_bytes):
     sep = '\t' if '\t' in first else ';' if first.count(';') > first.count(',') else ',' if ',' in first else r'\s+'
     df = pd.read_csv(io.StringIO(text), sep=sep, engine='python' if sep == r'\s+' else 'c')
     fs = None
-    time_cols = [c for c in df.columns if str(c).strip().lower().split(' ')[0] in ('time', 'times', 't', 'timestamp', 'sec', 'seconds')]
+    time_cols = [c for c in df.columns if _TIME_COLUMN.fullmatch(str(c).strip().lower())]
     if time_cols:
-        t = pd.to_numeric(df[time_cols[0]], errors='coerce').to_numpy()
-        dt = np.nanmedian(np.diff(t))
-        if np.isfinite(dt) and dt > 0:
-            fs = 1.0 / dt if dt < 1 else None
+        fs = _fs_from_times(pd.to_numeric(df[time_cols[0]], errors='coerce').to_numpy(dtype=float))
         df = df.drop(columns=time_cols)
     labels = [str(c) for c in df.columns]
     has_names = sum(standard_channel(l) is not None for l in labels) >= 8
     numeric = df.apply(pd.to_numeric, errors='coerce')
     if not has_names:
         numeric = numeric.dropna(axis=1, how='all')
+        # An unnamed leading time or row-number column is not an electrode
+        if numeric.shape[1] > len(MODEL_CHANNELS) and len(numeric) > 10:
+            steps = np.diff(numeric.iloc[:, 0].to_numpy(dtype=float))
+            if np.all(steps > 0) and steps.std() < 0.5 * steps.mean():
+                fs = fs or _fs_from_times(numeric.iloc[:, 0].to_numpy(dtype=float))
+                numeric = numeric.iloc[:, 1:]
         return numeric.to_numpy(dtype=float), None, fs
     return numeric.to_numpy(dtype=float), labels, fs
+
+
+def _fs_from_times(t):
+    """Sampling rate from a time column in seconds, milliseconds or microseconds, or None."""
+    steps = np.diff(t[np.isfinite(t)])
+    if not len(steps):
+        return None
+    dt = float(np.median(steps))
+    if dt <= 0 or dt == 1:  # 0, 1, 2, ... is a row number, not a time
+        return None
+    if abs(steps.mean() - dt) < 0.1 * dt:
+        dt = float(steps.mean())  # rounded times: the average step is the exact one
+    for per_second in (1, 1e3, 1e6):
+        fs = per_second / dt
+        if 20 <= fs <= 20000:
+            return float(round(fs)) if abs(fs - round(fs)) < 0.005 * fs else fs
+    return None
 
 
 def _array_2d(arr):
@@ -270,10 +323,14 @@ def convert_recording(filename, data_bytes, fs_hint=None):
         info['units'] = 'as uploaded'
         clinical = False
         if fs_from_time and not fs_hint:
-            info['steps'].append(f'Sampling rate {fs:g} Hz read from the time column')
+            info['steps'].append(f'Sampling rate {fs:g} Hz read from the file')
+        elif not fs_hint:
+            info['steps'].append(f'No sampling rate given: {fs:g} Hz assumed')
 
     if data.size == 0 or len(data) < 10:
         raise EEGImportError('The file contains no EEG samples.')
+    if not 20 <= fs <= 20000:
+        raise EEGImportError(f'The sampling rate {fs:g} Hz is not usable for EEG.')
     info['source_fs'] = round(fs, 3)
     info['source_channels'] = int(data.shape[1])
     info['duration_s'] = round(len(data) / fs, 2)
@@ -303,10 +360,19 @@ def convert_recording(filename, data_bytes, fs_hint=None):
         data = pd.DataFrame(data).interpolate(limit_direction='both').fillna(0).to_numpy()
         info['warnings'].append(f'{bad} missing values were filled in by interpolation.')
 
+    _check_signal(data, info)
+    if not clinical and np.median(data.std(axis=0)) < 1e-3:  # real EEG is 10-50 µV, so these are volts
+        data = data * 1e6
+        info['steps'].append('Values were in volts: converted to microvolts (µV)')
+
     if clinical:
         info['steps'].append('Converted to microvolts (µV)')
         data = data - np.median(data, axis=0)
         data, filter_steps = _filter(data, fs)
+        info['steps'].extend(filter_steps)
+    elif _needs_filter(data, fs):
+        data, filter_steps = _filter(data - np.median(data, axis=0), fs)
+        info['steps'].append('This table was not filtered yet, so it was cleaned like a clinical recording')
         info['steps'].extend(filter_steps)
 
     if abs(fs - TARGET_FS) > 1e-6:

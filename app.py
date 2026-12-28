@@ -1,26 +1,26 @@
+import io
 import os
 import json
 import glob
-import io
-import re
-from types import SimpleNamespace
-from flask import Flask, render_template, jsonify, request, send_file
+import zipfile
+from flask import Flask, abort, render_template, jsonify, request, send_file
 import numpy as np
 import pandas as pd
 import scipy.signal as signal
 import torch
+from werkzeug.exceptions import HTTPException
 
-from models import LEADv2
 from data_provider.uea import normalize_batch_ts
+from engine_loader import EngineBay, predict_clips
 import eeg_import
 
 app = Flask(__name__, template_folder='templates', static_folder='static')
 app.config['TEMPLATES_AUTO_RELOAD'] = True
 app.jinja_env.auto_reload = True
+app.config['MAX_CONTENT_LENGTH'] = 310 * 1024 * 1024  # just above the portal's 300 MB EEG limit
 
 # Base paths
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DATASET_DIR = os.path.join(BASE_DIR, 'dataset', 'L200', 'APAVA')
 
 # The repository stores X.dat in parts (GitHub's 100 MB file limit); join them on first start.
 from prepare_data import ensure_apava_data
@@ -30,15 +30,11 @@ CHECKPOINT_DIR = os.path.join(BASE_DIR, 'checkpoints')
 SAMPLE_DIR = os.path.join(BASE_DIR, 'sample_custom_datasets')
 os.makedirs(SAMPLE_DIR, exist_ok=True)
 
-# Global model state
-current_model = None
-current_checkpoint_path = None
-model_meta = {}
+# The AI model and its dataset. A new one can be put in the engine/ folder while the app runs,
+# so each request takes engine_bay.current() once and uses only that.
+engine_bay = EngineBay()
 
-CHANNEL_NAMES = [
-    'C3', 'C4', 'F3', 'F4', 'F7', 'F8', 'Fp1', 'Fp2',
-    'O1', 'O2', 'P3', 'P4', 'T7', 'T8', 'P7', 'P8'
-]
+CHANNEL_NAMES = eeg_import.MODEL_CHANNELS
 
 # Standard 10-20 2D coordinates normalized to [-1, 1] for topomap with brain lobes
 ELECTRODE_COORDS_2D = {
@@ -62,18 +58,27 @@ ELECTRODE_COORDS_2D = {
 
 def compute_spectral_features(raw_sample, fs=200.0):
     """
-    Compute neurophysiological EEG biomarkers from 16-channel array of shape (T, 16):
+    Compute neurophysiological EEG biomarkers from 16-channel array of shape (T, 16),
+    or (N, T, 16) for several clips (their spectra are averaged):
     - Theta band (4-8 Hz) vs Alpha band (8-12 Hz) ratio (TAR)
     - Slowing Factor: (Delta + Theta) / (Alpha + Beta)
-    - Dominant peak frequency in Hz
+    - Dominant posterior rhythm: the strongest frequency within 4-13 Hz (outside that
+      range slow drift and mains hum always win)
+    - Share of the 0.5-30 Hz power in each band
     - Parietal-Temporal TAR (primary Alzheimer's marker)
     """
     try:
-        nperseg = min(len(raw_sample), int(fs * 0.8))
+        raw_sample = np.asarray(raw_sample)
+        n_samples = raw_sample.shape[-2]
+        nperseg = min(n_samples, int(fs * 0.8))
         if nperseg < 32:
-            nperseg = len(raw_sample)
-        freqs, psd = signal.welch(raw_sample, fs=fs, nperseg=nperseg, axis=0)
-        
+            nperseg = n_samples
+        freqs, psd = signal.welch(raw_sample, fs=fs, nperseg=nperseg, axis=-2)
+        if psd.ndim == 3:
+            psd = psd.mean(axis=0)
+        if not np.isfinite(psd).all() or not (psd.sum(axis=0) > 0).any():
+            raise ValueError('no usable signal')
+
         delta_m = (freqs >= 0.5) & (freqs < 4.0)
         theta_m = (freqs >= 4.0) & (freqs < 8.0)
         alpha_m = (freqs >= 8.0) & (freqs < 12.0)
@@ -84,120 +89,77 @@ def compute_spectral_features(raw_sample, fs=200.0):
         alpha_p = np.mean(psd[alpha_m], axis=0) if np.any(alpha_m) else np.zeros(16)
         beta_p  = np.mean(psd[beta_m], axis=0)  if np.any(beta_m)  else np.zeros(16)
         
-        tar_channels = (theta_p / (alpha_p + 1e-6)).tolist()
+        # Tiny floor relative to the signal, so the ratios don't depend on the units
+        eps = 1e-9 * float(psd.max())
+        tar_channels = (theta_p / (alpha_p + eps)).tolist()
         avg_tar = float(np.mean(tar_channels))
         
         pt_indices = [CHANNEL_NAMES.index(c) for c in ['P3', 'P4', 'T7', 'T8'] if c in CHANNEL_NAMES]
         pt_tar = float(np.mean([tar_channels[i] for i in pt_indices])) if pt_indices else avg_tar
         
-        slowing_index = float(np.mean((delta_p + theta_p) / (alpha_p + beta_p + 1e-6)))
+        slowing_index = float(np.mean((delta_p + theta_p) / (alpha_p + beta_p + eps)))
         
         post_indices = [CHANNEL_NAMES.index(c) for c in ['O1', 'O2', 'P3', 'P4'] if c in CHANNEL_NAMES]
         post_psd = np.mean(psd[:, post_indices], axis=1) if post_indices else np.mean(psd, axis=1)
-        dom_freq = float(freqs[np.argmax(post_psd)])
-        
+        rhythm = (freqs >= 4.0) & (freqs <= 13.0)
+        dom_freq = float(freqs[rhythm][np.argmax(post_psd[rhythm])])
+
+        band_sums = {name: float(psd[m].sum()) for name, m in
+                     (('delta', delta_m), ('theta', theta_m), ('alpha', alpha_m), ('beta', beta_m))}
+        band_total = sum(band_sums.values()) or 1.0
+
         return {
             'avg_tar': round(avg_tar, 2),
             'pt_tar': round(pt_tar, 2),
             'slowing_index': round(slowing_index, 2),
             'dominant_frequency_hz': round(dom_freq, 1),
             'tar_interpretation': 'Pathological Slowing (AD Marker)' if avg_tar >= 1.3 else ('Borderline Rhythms' if avg_tar >= 0.9 else 'Normal Rhythms (Healthy)'),
-            'tar_channels': {CHANNEL_NAMES[i]: round(tar_channels[i], 2) for i in range(len(CHANNEL_NAMES))}
+            'tar_channels': {CHANNEL_NAMES[i]: round(tar_channels[i], 2) for i in range(len(CHANNEL_NAMES))},
+            'band_power': {name: round(v / band_total, 3) for name, v in band_sums.items()}
         }
-    except Exception as e:
+    except Exception:
+        # Never invent normal-looking values: the pages show a dash for null
         return {
-            'avg_tar': 1.0,
-            'pt_tar': 1.0,
-            'slowing_index': 1.0,
-            'dominant_frequency_hz': 10.0,
-            'tar_interpretation': 'Standard',
-            'tar_channels': {}
+            'avg_tar': None,
+            'pt_tar': None,
+            'slowing_index': None,
+            'dominant_frequency_hz': None,
+            'tar_interpretation': None,
+            'tar_channels': {},
+            'band_power': None
         }
-
-def find_best_checkpoint():
-    checkpoints = glob.glob(os.path.join(CHECKPOINT_DIR, '**', 'checkpoint.pth'), recursive=True)
-    if not checkpoints:
-        return None
-    for ckpt in checkpoints:
-        if 'APAVA' in ckpt:
-            return ckpt
-    return checkpoints[0]
-
-def load_checkpoint(ckpt_path):
-    global current_model, current_checkpoint_path, model_meta
-    if not os.path.exists(ckpt_path):
-        return False, f"File not found: {ckpt_path}"
-    
-    try:
-        state_dict = torch.load(ckpt_path, map_location='cpu')
-        
-        d_model = state_dict['enc_embedding.pos_embedding'].shape[2]
-        patch_len = state_dict['enc_embedding.value_embedding.weight'].shape[1]
-        e_layers = max([int(k.split('.')[2]) for k in state_dict.keys() if 'encoder.attn_layers' in k]) + 1
-        num_classes = state_dict['classifier.weight'].shape[0] if 'classifier.weight' in state_dict else 2
-        # conv2 maps d_ff -> d_model (conv1 outputs 2*d_ff for the SwiGLU split)
-        d_ff = state_dict['encoder.attn_layers.0.conv2.weight'].shape[1] if 'encoder.attn_layers.0.conv2.weight' in state_dict else d_model * 2
-        # The head count leaves no trace in the weight shapes; run.py records it
-        # in the checkpoint folder name (e.g. nh4_el4_dm128_df256_seed41).
-        nh_match = re.search(r'nh(\d+)_', os.path.basename(os.path.dirname(ckpt_path)))
-        n_heads = int(nh_match.group(1)) if nh_match else 4
-
-        args = SimpleNamespace(
-            task_name='supervised',
-            output_attention=False,
-            seq_len=200,
-            enc_in=len(CHANNEL_NAMES),
-            c_out=num_classes,
-            num_class=num_classes,
-            d_model=d_model,
-            n_heads=n_heads,
-            e_layers=e_layers,
-            d_ff=d_ff,
-            patch_len=patch_len,
-            stride=patch_len,
-            dropout=0.1,
-            activation='gelu',
-            montage_name='standard_1005',
-            channel_names=','.join(CHANNEL_NAMES),
-            sampling_rate_list='200,100,50',
-            use_gpu=False,
-            augmentations='none'
-        )
-        
-        model = LEADv2.Model(args)
-        model.load_state_dict(state_dict)
-        model.eval()
-        
-        current_model = model
-        current_checkpoint_path = ckpt_path
-        total_params = sum(p.numel() for p in model.parameters())
-        model_meta = {
-            'checkpoint_path': os.path.relpath(ckpt_path, BASE_DIR),
-            'd_model': d_model,
-            'patch_len': patch_len,
-            'e_layers': e_layers,
-            'n_heads': n_heads,
-            'd_ff': d_ff,
-            'total_params': total_params,
-            'channels': CHANNEL_NAMES,
-            'seq_len': 200,
-            'classes': ['Healthy Control (Normal)', 'Alzheimer\'s Disease (AD)']
-        }
-        return True, "Loaded successfully"
-    except Exception as e:
-        return False, str(e)
-
-# Load default checkpoint
-default_ckpt = find_best_checkpoint()
-if default_ckpt:
-    load_checkpoint(default_ckpt)
 
 @app.after_request
 def add_header(response):
-    response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate, max-age=0"
-    response.headers["Pragma"] = "no-cache"
-    response.headers["Expires"] = "0"
+    if request.path.startswith('/static/'):
+        response.headers['Cache-Control'] = 'no-cache'  # keep a copy, but check it is still current (304)
+    else:
+        response.headers['Cache-Control'] = 'no-cache, no-store, must-revalidate, max-age=0'
+        response.headers['Pragma'] = 'no-cache'
+        response.headers['Expires'] = '0'
+    response.headers['X-Content-Type-Options'] = 'nosniff'
+    response.headers['X-Frame-Options'] = 'SAMEORIGIN'
+    response.headers['Referrer-Policy'] = 'same-origin'
     return response
+
+@app.errorhandler(HTTPException)
+def api_http_error(e):
+    """API errors as JSON, so the pages can always show a message."""
+    if not request.path.startswith('/api/'):
+        return e
+    messages = {404: 'Not found.', 413: 'File is too large (limit 300 MB).', 500: 'Something went wrong on the server.'}
+    return jsonify({'success': False, 'error': messages.get(e.code, e.description)}), e.code
+
+def json_body():
+    """The request's JSON object; anything else counts as empty."""
+    data = request.get_json(silent=True)
+    return data if isinstance(data, dict) else {}
+
+def int_param(source, key, default):
+    try:
+        return int(source.get(key, default))
+    except (TypeError, ValueError):
+        abort(400, description=f'{key} must be a whole number.')
 
 # Public website pages. Each one renders the shared shell (site.html) plus
 # its own page script in static/site/<page>.jsx; they open in the same tab.
@@ -205,8 +167,10 @@ SITE_PAGES = {
     'home': 'Home',
     'workflow': 'Workflow',
     'architecture': 'Architecture',
+    'engine': 'AI Engine',
     'contact': 'Feedback & Contact',
     'login': 'Log in',
+    'account': 'Password & account',
     'dashboard': 'Dashboard',
 }
 
@@ -214,7 +178,13 @@ SITE_PAGES = {
 SITE_PAGE_SCRIPTS = {
     'dashboard': ['portal_common', 'doctor', 'patient', 'developer', 'researcher'],
     'login': ['portal_common'],
+    'account': ['portal_common'],
 }
+
+@app.context_processor
+def engine_for_pages():
+    """engine_watch.js compares this with the running engine and refreshes the page after a change."""
+    return {'engine_id': engine_bay.current().id}
 
 def render_site_page(page):
     scripts = SITE_PAGE_SCRIPTS.get(page, []) + [page]
@@ -232,6 +202,10 @@ def workflow_page():
 def architecture_page():
     return render_site_page('architecture')
 
+@app.route('/engine')
+def engine_page():
+    return render_site_page('engine')
+
 @app.route('/contact')
 def contact_page():
     return render_site_page('contact')
@@ -239,6 +213,10 @@ def contact_page():
 @app.route('/login')
 def login_page():
     return render_site_page('login')
+
+@app.route('/account')
+def account_page():
+    return render_site_page('account')
 
 @app.route('/dashboard')
 def dashboard_page():
@@ -251,90 +229,80 @@ def diagnostic():
 
 @app.route('/api/status', methods=['GET'])
 def get_status():
+    engine = engine_bay.current()
     available_ckpts = [
         os.path.relpath(p, BASE_DIR)
         for p in glob.glob(os.path.join(CHECKPOINT_DIR, '**', 'checkpoint.pth'), recursive=True)
     ]
     return jsonify({
-        'model_loaded': current_model is not None,
-        'model_meta': model_meta,
+        'model_loaded': engine.model is not None,
+        'model_meta': engine.meta,
+        'engine': engine_bay.status(),
         'available_checkpoints': available_ckpts,
-        'dataset_available': os.path.exists(os.path.join(DATASET_DIR, 'meta.json')),
+        'dataset_available': engine.data is not None,
         'channels': CHANNEL_NAMES,
         'electrodes_2d': ELECTRODE_COORDS_2D
     })
 
-@app.route('/api/load-checkpoint', methods=['POST'])
-def api_load_checkpoint():
-    data = request.json or {}
-    ckpt_rel = data.get('checkpoint_path')
-    if not ckpt_rel:
-        return jsonify({'success': False, 'error': 'No checkpoint path provided'}), 400
-    full_path = os.path.join(BASE_DIR, ckpt_rel)
-    success, msg = load_checkpoint(full_path)
-    return jsonify({'success': success, 'message': msg, 'meta': model_meta})
+@app.route('/api/engine', methods=['GET'])
+def get_engine():
+    """Which engine is running and what the engine/ folder holds (asked every few seconds by open pages)."""
+    return jsonify(engine_bay.status())
+
+# Everything train_engine.py needs on another machine, and nothing else (no accounts, no data)
+TRAINING_CODE = ('run.py', 'train_engine.py', 'engine_loader.py', 'eeg_import.py', 'prepare_data.py', 'requirements.txt',
+                 'data_provider', 'exp', 'layers', 'models', 'utils')
+
+@app.route('/api/engine/code.zip', methods=['GET'])
+def download_training_code():
+    """The training code as one small file, to upload to Google Colab or Kaggle."""
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED) as z:
+        for name in TRAINING_CODE:
+            path = os.path.join(BASE_DIR, name)
+            files = [path] if os.path.isfile(path) else glob.glob(os.path.join(path, '**', '*.py'), recursive=True)
+            for f in files:
+                z.write(f, os.path.relpath(f, BASE_DIR))
+    out.seek(0)
+    return send_file(out, mimetype='application/zip', as_attachment=True, download_name='code.zip')
+
+def engine_with_data():
+    engine = engine_bay.current()
+    if engine.data is None:
+        abort(404, description='Dataset not found')
+    return engine
 
 @app.route('/api/patients', methods=['GET'])
 def get_patients():
-    meta_path = os.path.join(DATASET_DIR, 'meta.json')
-    y_path = os.path.join(DATASET_DIR, 'y.dat')
-    
-    if not os.path.exists(meta_path) or not os.path.exists(y_path):
-        return jsonify({'error': 'Dataset not found'}), 404
-        
-    with open(meta_path, 'r') as f:
-        meta = json.load(f)
-    N = int(meta['N'])
-    
-    y_mem = np.memmap(y_path, dtype=np.float32, mode='r', shape=(N, 3))
-    labels = y_mem[:, 0].astype(int)
-    sids = y_mem[:, 1].astype(int)
-    
-    test_ids = [1, 2, 17, 18]
-    val_ids = [15, 16, 19, 20]
-    
+    engine = engine_with_data()
     patients = []
-    for sid in np.unique(sids):
-        sid = int(sid)
-        idx = np.where(sids == sid)[0]
-        lab = int(labels[idx[0]])
-        
-        split_group = "Train"
-        if sid in test_ids:
-            split_group = "Test"
-        elif sid in val_ids:
-            split_group = "Validation"
-            
+    for p in engine.data.people:
+        if engine.split is None:
+            split_group = 'Dataset'  # not known who this model was trained on
+        elif p['id'] in engine.split['test']:
+            split_group = 'Test'
+        else:
+            split_group = 'Validation' if p['id'] in engine.split['val'] else 'Train'
         patients.append({
-            'subject_id': sid,
-            'label': lab,
-            'diagnosis': 'Alzheimer\'s Disease (AD)' if lab == 1 else 'Healthy Control (HC)',
-            'clip_count': int(len(idx)),
+            'subject_id': p['id'],
+            'label': p['label'],
+            'diagnosis': 'Alzheimer\'s Disease (AD)' if p['label'] == 1 else 'Healthy Control (HC)',
+            'clip_count': p['clips'],
             'split_group': split_group,
-            'is_test': sid in test_ids
+            'is_test': split_group == 'Test'
         })
-        
+
     patients.sort(key=lambda p: (0 if p['is_test'] else 1, p['subject_id']))
     return jsonify({'patients': patients, 'total_patients': len(patients)})
 
 @app.route('/api/eeg-sample', methods=['GET'])
 def get_eeg_sample():
-    sid = int(request.args.get('subject_id', 1))
-    clip_idx = int(request.args.get('clip_idx', 0))
+    sid = int_param(request.args, 'subject_id', 1)
+    clip_idx = int_param(request.args, 'clip_idx', 0)
     
-    meta_path = os.path.join(DATASET_DIR, 'meta.json')
-    X_path = os.path.join(DATASET_DIR, 'X.dat')
-    y_path = os.path.join(DATASET_DIR, 'y.dat')
-    
-    with open(meta_path, 'r') as f:
-        meta = json.load(f)
-    N, T, C = int(meta['N']), int(meta['T']), int(meta['C'])
-    
-    X_mem = np.memmap(X_path, dtype=np.float32, mode='r', shape=(N, T, C))
-    y_mem = np.memmap(y_path, dtype=np.float32, mode='r', shape=(N, 3))
-    
-    sids = y_mem[:, 1].astype(int)
-    subject_indices = np.where(sids == sid)[0]
+    data = engine_with_data().data
+    X_mem, y_mem = data.x(), data.y
+    subject_indices = data.clips_of(sid)
     
     if len(subject_indices) == 0:
         return jsonify({'error': f'Subject {sid} not found'}), 404
@@ -360,8 +328,8 @@ def get_eeg_sample():
         'true_label': true_label,
         'true_diagnosis': 'Alzheimer\'s Disease (AD)' if true_label == 1 else 'Healthy Control (HC)',
         'sampling_rate': fs,
-        'duration_seconds': T / fs,
-        'timestamps': T,
+        'duration_seconds': len(raw_sample) / fs,
+        'timestamps': len(raw_sample),
         'channels': CHANNEL_NAMES,
         'traces': traces,
         'channel_powers': channel_powers,
@@ -370,27 +338,17 @@ def get_eeg_sample():
 
 @app.route('/api/predict', methods=['POST'])
 def predict():
-    if current_model is None:
+    engine = engine_with_data()
+    if engine.model is None:
         return jsonify({'error': 'No model checkpoint loaded'}), 500
         
-    data = request.json or {}
-    sid = int(data.get('subject_id', 1))
-    active_clip_idx = int(data.get('clip_idx', 0))
+    data = json_body()
+    sid = int_param(data, 'subject_id', 1)
+    active_clip_idx = int_param(data, 'clip_idx', 0)
     run_full_subject = bool(data.get('run_full_subject', True))
     
-    meta_path = os.path.join(DATASET_DIR, 'meta.json')
-    X_path = os.path.join(DATASET_DIR, 'X.dat')
-    y_path = os.path.join(DATASET_DIR, 'y.dat')
-    
-    with open(meta_path, 'r') as f:
-        meta = json.load(f)
-    N, T, C = int(meta['N']), int(meta['T']), int(meta['C'])
-    
-    X_mem = np.memmap(X_path, dtype=np.float32, mode='r', shape=(N, T, C))
-    y_mem = np.memmap(y_path, dtype=np.float32, mode='r', shape=(N, 3))
-    
-    sids = y_mem[:, 1].astype(int)
-    subject_indices = np.where(sids == sid)[0]
+    X_mem, y_mem = engine.data.x(), engine.data.y
+    subject_indices = engine.data.clips_of(sid)
     
     if len(subject_indices) == 0:
         return jsonify({'error': f'Subject {sid} not found'}), 404
@@ -400,17 +358,10 @@ def predict():
     # 1. Inference on active clip
     active_global_idx = subject_indices[active_clip_idx]
     active_raw = X_mem[active_global_idx]
-    active_sample = X_mem[active_global_idx:active_global_idx+1]
-    norm_active = normalize_batch_ts(active_sample)
     active_fs = float(y_mem[active_global_idx, 2])
     true_label = int(y_mem[active_global_idx, 0])
     
-    with torch.no_grad():
-        x_tensor = torch.tensor(norm_active, dtype=torch.float32)
-        fs_tensor = torch.tensor([active_fs], dtype=torch.float32)
-        logits = current_model(x_tensor, None, None, None, fs_tensor, None)
-        active_probs = torch.softmax(logits, dim=-1)[0].numpy().tolist()
-        
+    active_probs = predict_clips(engine.model, active_raw[np.newaxis], [active_fs])[0].tolist()
     clip_pred_label = int(np.argmax(active_probs))
     spectral_metrics = compute_spectral_features(active_raw, fs=active_fs)
     
@@ -418,15 +369,7 @@ def predict():
     num_eval_clips = min(len(subject_indices), 25) if run_full_subject else 1
     eval_indices = subject_indices[:num_eval_clips]
     
-    eval_samples = X_mem[eval_indices]
-    norm_eval = normalize_batch_ts(eval_samples)
-    eval_fs = torch.tensor(y_mem[eval_indices, 2], dtype=torch.float32)
-    
-    with torch.no_grad():
-        eval_x = torch.tensor(norm_eval, dtype=torch.float32)
-        all_logits = current_model(eval_x, None, None, None, eval_fs, None)
-        all_probs = torch.softmax(all_logits, dim=-1).numpy()
-        
+    all_probs = predict_clips(engine.model, X_mem[eval_indices], y_mem[eval_indices, 2])
     clip_predictions = np.argmax(all_probs, axis=1)
     votes_ad = int(np.sum(clip_predictions == 1))
     votes_control = int(np.sum(clip_predictions == 0))
@@ -548,18 +491,19 @@ def parse_eeg_matrix(df_or_arr):
 @app.route('/api/load-sample', methods=['GET'])
 def load_sample():
     filename = request.args.get('filename', 'sample_1_alzheimers_patient.csv')
+    if filename not in {m['id'] for m in SAMPLE_METADATA}:  # only the listed samples, never a path
+        return jsonify({'error': 'Sample file not found'}), 404
     file_path = os.path.join(SAMPLE_DIR, filename)
-    
     if not os.path.exists(file_path):
         return jsonify({'error': f'Sample file {filename} not found'}), 404
-        
+    clip_idx = int_param(request.args, 'clip_idx', 0)
+
     try:
         df = pd.read_csv(file_path)
         if len(df) == 0:
             return jsonify({'error': 'Template is empty. Please enter your data into this CSV and re-upload.'}), 400
             
         arr = parse_eeg_matrix(df)
-        clip_idx = int(request.args.get('clip_idx', 0))
         
         total_clips = max(1, len(arr) // 200)
         clip_idx = max(0, min(clip_idx, total_clips - 1))
@@ -582,7 +526,7 @@ def load_sample():
         # Person-level result, as everywhere else in the app: the model's
         # probabilities averaged over the sample's clips (up to 25), not just
         # the 1-second clip on screen. A 1-clip sample gives the same as before.
-        prediction_result = analyze_eeg_array(arr)['prediction'] if current_model is not None else None
+        prediction_result = analyze_eeg_array(arr)['prediction']
             
         meta = next((m for m in SAMPLE_METADATA if m['id'] == filename), None)
         
@@ -602,38 +546,13 @@ def load_sample():
     except Exception as e:
         return jsonify({'error': str(e)}), 500
 
-class UnsupportedEEGFormat(ValueError):
-    pass
-
-def read_eeg_file(filename, data_bytes):
-    """Parse an uploaded EEG recording into a (T, 16) array at 200 Hz.
-    .csv/.json/.npy keep the original Studio parsing; clinical exports
-    (EDF, BDF, BrainVision, EEGLAB, ...) go through eeg_import."""
-    name = (filename or '').lower()
-    if name.endswith(eeg_import.CLINICAL_EXTENSIONS) or name.endswith(('.txt', '.tsv')):
-        try:
-            return eeg_import.convert_recording(filename, data_bytes)[0]
-        except eeg_import.EEGImportError as e:
-            raise UnsupportedEEGFormat(str(e))
-    if name.endswith('.csv'):
-        return parse_eeg_matrix(pd.read_csv(io.BytesIO(data_bytes)))
-    if name.endswith('.json'):
-        content = json.loads(data_bytes.decode('utf-8'))
-        if isinstance(content, dict) and 'data' in content:
-            return parse_eeg_matrix(np.array(content['data']))
-        return parse_eeg_matrix(np.array(content))
-    if name.endswith('.npy'):
-        return parse_eeg_matrix(np.load(io.BytesIO(data_bytes)))
-    raise UnsupportedEEGFormat('Unsupported format. Upload .edf, .bdf, .csv, .txt, .json or .npy '
-                               '(or a .zip of BrainVision/EEGLAB files).')
-
 def analyze_eeg_array(arr, clip_indices=None, max_clips=25):
     """Spectral biomarkers plus the model's patient-level prediction averaged
     over several 1-second clips.
 
     Default (Studio): the first `max_clips` clips, biomarkers from clip 1.
     With clip_indices (portal, long clinical recordings): up to `max_clips`
-    clips spread evenly over the usable clips, biomarkers over 30 of them."""
+    clips spread evenly over the usable clips, biomarkers over 30 of those."""
     total_clips = max(1, len(arr) // 200)
     if clip_indices:
         clip_indices = list(clip_indices)
@@ -653,7 +572,8 @@ def analyze_eeg_array(arr, clip_indices=None, max_clips=25):
     channel_powers = np.var(raw_clip, axis=0).tolist()
     spectral_source = raw_clip
     if len(clip_indices) > 1 and max_clips > 25:
-        spectral_source = np.concatenate([get_clip(i) for i in clip_indices[:30]])
+        spread = np.linspace(0, len(clip_indices) - 1, min(30, len(clip_indices))).round().astype(int)
+        spectral_source = np.stack([get_clip(clip_indices[i]) for i in spread])
     spectral_metrics = compute_spectral_features(spectral_source, fs=200.0)
 
     traces = {}
@@ -661,16 +581,11 @@ def analyze_eeg_array(arr, clip_indices=None, max_clips=25):
         traces[ch_name] = raw_clip[:, c_idx].tolist()
 
     prediction_result = None
-    if current_model is not None:
+    engine = engine_bay.current()
+    if engine.model is not None:
         eval_clips = len(clip_indices)
         clips_3d = np.array([get_clip(i) for i in clip_indices], dtype=np.float32)
-        norm_clips = normalize_batch_ts(clips_3d)
-
-        with torch.no_grad():
-            x_t = torch.tensor(norm_clips, dtype=torch.float32)
-            fs_t = torch.tensor([200.0] * eval_clips, dtype=torch.float32)
-            all_logits = current_model(x_t, None, None, None, fs_t, None)
-            all_probs = torch.softmax(all_logits, dim=-1).numpy()
+        all_probs = predict_clips(engine.model, clips_3d, [200.0] * eval_clips)
 
         clip_predictions = np.argmax(all_probs, axis=1)
         votes_ad = int(np.sum(clip_predictions == 1))
@@ -697,6 +612,7 @@ def analyze_eeg_array(arr, clip_indices=None, max_clips=25):
         'channel_powers': channel_powers,
         'spectral_metrics': spectral_metrics,
         'prediction': prediction_result,
+        'engine': engine.label,
     }
 
 @app.route('/api/upload-custom', methods=['POST'])
@@ -711,8 +627,8 @@ def upload_custom():
         return jsonify({'error': 'No file selected'}), 400
         
     try:
-        arr = read_eeg_file(uploaded_file.filename, uploaded_file.read())
-    except UnsupportedEEGFormat as e:
+        arr = eeg_import.convert_recording(uploaded_file.filename, uploaded_file.read())[0]
+    except eeg_import.EEGImportError as e:
         return jsonify({'error': str(e)}), 400
     except Exception as e:
         return jsonify({'error': f'Parsing failed: {str(e)}'}), 400
@@ -779,12 +695,15 @@ def eeg_transform_demo():
             'patches_per_channel': 4,
         }
 
-        if current_model is not None:
+        engine = engine_bay.current()
+        model = engine.model
+        result['custom_engine'] = engine.custom
+        if model is not None:
             with torch.no_grad():
                 x_t = torch.tensor(norm, dtype=torch.float32)
                 fs_t = torch.tensor([200.0], dtype=torch.float32)
-                tokens = current_model.enc_embedding(x_t, fs_t)[0]  # (16*4, d_model), channel-major
-                probs = torch.softmax(current_model(x_t, None, None, None, fs_t, None), dim=-1)[0]
+                tokens = model.enc_embedding(x_t, fs_t)[0]  # (16*4, d_model), channel-major
+                probs = torch.softmax(model(x_t, None, None, None, fs_t, None), dim=-1)[0]
             result['tokens'] = np.round(tokens.numpy(), 3).tolist()
             result['d_model'] = int(tokens.shape[1])
             result['prob_control'] = float(probs[0])
@@ -802,10 +721,13 @@ FEEDBACK_FILE = os.path.join(FEEDBACK_DIR, 'feedback.jsonl')
 
 @app.route('/api/feedback', methods=['POST'])
 def submit_feedback():
-    data = request.json or {}
+    data = json_body()
     message = str(data.get('message', '')).strip()
     if not message:
         return jsonify({'success': False, 'error': 'Please write a message.'}), 400
+    # shortcut: one global cap on the local file, use a per-visitor limit if this is ever hosted
+    if os.path.exists(FEEDBACK_FILE) and os.path.getsize(FEEDBACK_FILE) > 20 * 1024 * 1024:
+        return jsonify({'success': False, 'error': 'The feedback box is full. Please contact the team directly.'}), 503
     try:
         rating = int(data.get('rating', 0))
     except (TypeError, ValueError):
@@ -848,7 +770,7 @@ init_portal(app, BASE_DIR, eeg_import, analyze_eeg_array, describe_clip)
 if __name__ == '__main__':
     print("==============================================================")
     print("  LEAD-AI: Alzheimer's Disease EEG Diagnostic Web App")
-    print(f"  Active Checkpoint: {model_meta.get('checkpoint_path', 'None')}")
+    print(f"  Active Checkpoint: {engine_bay.engine.meta.get('checkpoint_path', 'None')}")
     print("  Developer sign-up key: see instance/developer_key.txt")
     print("  Starting server at: http://127.0.0.1:5000")
     print("==============================================================")

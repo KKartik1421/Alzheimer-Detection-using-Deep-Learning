@@ -29,6 +29,7 @@ This is a local demonstration system, not a certified medical records system.
 """
 import io
 import json
+import math
 import os
 import re
 import secrets
@@ -184,6 +185,10 @@ EVALUATION_COLUMNS = {
 PATIENT_COLUMNS = {
     'archived_at': 'TEXT',  # doctor moved the patient to the Archived list (doctor-side only)
     'removed_at': 'TEXT',   # doctor deleted the patient from their account; the patient keeps released reports
+    'former_names': "TEXT DEFAULT '[]'",  # names before a correction, so they stay hidden from developers too
+}
+USER_COLUMNS = {
+    'recovery_hash': 'TEXT',  # hash of the recovery code that resets a forgotten password
 }
 
 
@@ -207,7 +212,7 @@ def _migrate_user_roles(conn):
 def _ensure_schema(conn):
     conn.executescript(SCHEMA)
     _migrate_user_roles(conn)
-    for table, columns in (('evaluations', EVALUATION_COLUMNS), ('patients', PATIENT_COLUMNS)):
+    for table, columns in (('evaluations', EVALUATION_COLUMNS), ('patients', PATIENT_COLUMNS), ('users', USER_COLUMNS)):
         existing = {row[1] for row in conn.execute(f'PRAGMA table_info({table})')}
         for column, decl in columns.items():
             if column not in existing:
@@ -264,10 +269,12 @@ def _random_code(length):
 
 def get_db():
     if 'portal_db' not in g:
+        missing = not os.path.exists(_state['db_path'])
         g.portal_db = sqlite3.connect(_state['db_path'])
         g.portal_db.row_factory = sqlite3.Row
         g.portal_db.execute('PRAGMA foreign_keys = ON')
-        _ensure_schema(g.portal_db)  # recreates tables if portal.db was deleted while running
+        if missing:
+            _ensure_schema(g.portal_db)  # portal.db was deleted while running
     return g.portal_db
 
 
@@ -287,6 +294,36 @@ def text(data, key, limit=2000):
 
 def error(message, status=400):
     return jsonify({'success': False, 'error': message}), status
+
+
+def json_body():
+    """The request's JSON object; anything else counts as empty."""
+    data = request.get_json(silent=True)
+    return data if isinstance(data, dict) else {}
+
+
+# Too many wrong passwords or access codes for one account pause that login.
+# shortcut: kept in memory (a restart clears it), move to the database if the app runs in several processes
+MAX_LOGIN_FAILURES = 8
+LOGIN_PAUSE_S = 300
+_login_failures = {}  # (visitor address, account) -> [failures, time of the last one]
+_NO_ACCOUNT_HASH = generate_password_hash(secrets.token_hex(16))
+
+
+def _login_paused(key):
+    count, last = _login_failures.get(key, (0, 0))
+    if time.time() - last > LOGIN_PAUSE_S:
+        _login_failures.pop(key, None)
+        return False
+    return count >= MAX_LOGIN_FAILURES
+
+
+def _login_failed(key):
+    if len(_login_failures) > 5000:
+        cutoff = time.time() - LOGIN_PAUSE_S
+        for k in [k for k, v in _login_failures.items() if v[1] < cutoff]:
+            _login_failures.pop(k, None)
+    _login_failures[key] = [_login_failures.get(key, (0, 0))[0] + 1, time.time()]
 
 
 # ---------------------------------------------------------------------------
@@ -376,8 +413,16 @@ def _touch_login_session(ended_by=None):
 def _record_activity():
     if request.endpoint == 'static' or request.path.startswith('/static/'):
         return
-    if session.get('login_session_id'):
-        _touch_login_session()
+    if not (session.get('user_id') or session.get('patient_id')):
+        return
+    # The cookie alone is not enough: a login that was ended (log out, new access
+    # code) stays ended, even if an old copy of the cookie is sent again.
+    row = get_db().execute('SELECT logout_at FROM login_sessions WHERE id = ?',
+                           (session.get('login_session_id'),)).fetchone()
+    if row is None or row['logout_at']:
+        session.clear()
+        return
+    _touch_login_session()
 
 
 def _login(account_type, account_id):
@@ -468,6 +513,7 @@ def evaluation_dict(e, for_patient=False):
         'medicines': _json_or(e['medicines'], []), 'follow_up': e['follow_up'] or '',
         'released': bool(e['released']), 'released_at': e['released_at'],
         'attachments': [attachment_dict(a) for a in attachments],
+        'engine': conversion.get('engine'),  # None for reports made before the AI engine could be changed
         # Conversion summary without file-specific labels for the patient
         'recording': {k: conversion.get(k) for k in ('source_format', 'source_fs', 'duration_s', 'target_fs')},
     }
@@ -506,19 +552,37 @@ def suggestion_dict(s, include_doctor=False):
 def auth_me():
     user = current_user()
     if user is not None:
-        return jsonify({'role': user['role'], 'user': user_dict(user)})
+        return jsonify({'role': user['role'], 'user': {**user_dict(user), 'has_recovery_code': bool(user['recovery_hash'])}})
     patient = current_patient()
     if patient is not None:
         return jsonify({'role': 'patient', 'user': {'name': patient['name'], 'patient_code': patient['patient_code']}})
     return jsonify({'role': None, 'user': None})
 
 
+MIN_PASSWORD = 8
+
+
+def _new_recovery_code(db, user_id):
+    """Replace the account's recovery code; only its hash is kept, so it is shown once."""
+    code = _random_code(12)
+    db.execute('UPDATE users SET recovery_hash = ? WHERE id = ?', (generate_password_hash(code), user_id))
+    return '-'.join(code[i:i + 4] for i in range(0, 12, 4))
+
+
+def _set_password(db, user_id, password, keep_session=None):
+    """Store a new password and log the account out everywhere else."""
+    db.execute('UPDATE users SET password_hash = ? WHERE id = ?', (generate_password_hash(password), user_id))
+    db.execute("UPDATE login_sessions SET logout_at = ?, ended_by = 'password changed' "
+               "WHERE account_type = 'user' AND account_id = ? AND logout_at IS NULL AND id IS NOT ?",
+               (now(), user_id, keep_session))
+
+
 def _register(role, data, extra):
     name, email, password = text(data, 'name', 120), text(data, 'email', 200).lower(), str(data.get('password', ''))
-    if not name or not email or '@' not in email:
+    if not name or not re.fullmatch(r'[^@\s]+@[^@\s]+\.[^@\s]+', email):
         return error('Please enter your name and a valid email address.')
-    if len(password) < 8:
-        return error('Password must be at least 8 characters.')
+    if len(password) < MIN_PASSWORD:
+        return error(f'Password must be at least {MIN_PASSWORD} characters.')
     db = get_db()
     if db.execute('SELECT 1 FROM users WHERE email = ?', (email,)).fetchone():
         return error('An account with this email already exists.')
@@ -527,14 +591,15 @@ def _register(role, data, extra):
         'VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
         (role, name, email, generate_password_hash(password), extra.get('registration_no'),
          extra.get('specialization'), extra.get('hospital'), now()))
+    recovery_code = _new_recovery_code(db, cur.lastrowid)
     db.commit()
     _login('user', cur.lastrowid)
-    return jsonify({'success': True, 'role': role})
+    return jsonify({'success': True, 'role': role, 'recovery_code': recovery_code})
 
 
 @portal.route('/api/auth/doctor/register', methods=['POST'])
 def doctor_register():
-    data = request.json or {}
+    data = json_body()
     reg = text(data, 'registration_no', 60).upper()
     if not reg:
         return error('Please enter your medical registration number.')
@@ -549,8 +614,8 @@ def doctor_register():
 
 @portal.route('/api/auth/developer/register', methods=['POST'])
 def developer_register():
-    data = request.json or {}
-    if not secrets.compare_digest(text(data, 'developer_key', 100), _state['developer_key']):
+    data = json_body()
+    if not secrets.compare_digest(text(data, 'developer_key', 100).encode(), _state['developer_key'].encode()):
         return error('Invalid developer key. Find it in instance/developer_key.txt on the server.', 403)
     return _register('developer', data, {})
 
@@ -558,35 +623,119 @@ def developer_register():
 @portal.route('/api/auth/user/register', methods=['POST'])
 def researcher_register():
     """A user who is neither a doctor nor a patient (student, researcher)."""
-    data = request.json or {}
+    data = json_body()
     return _register('researcher', data, {'hospital': text(data, 'institution', 200)})
 
 
 @portal.route('/api/auth/login', methods=['POST'])
 def user_login():
     """Doctors, developers and users (researchers) log in with email + password."""
-    data = request.json or {}
+    data = json_body()
     role = text(data, 'role', 20)
+    key = (request.remote_addr, role, text(data, 'email', 200).lower())
+    if _login_paused(key):
+        return error('Too many wrong attempts. Please wait 5 minutes and try again.', 429)
     user = get_db().execute('SELECT * FROM users WHERE email = ? AND role = ?',
                             (text(data, 'email', 200).lower(), role)).fetchone()
-    if user is None or not check_password_hash(user['password_hash'], str(data.get('password', ''))):
+    # Always check a hash, so the reply takes as long whether or not the account exists
+    ok = check_password_hash(user['password_hash'] if user else _NO_ACCOUNT_HASH, str(data.get('password', '')))
+    if user is None or not ok:
+        _login_failed(key)
         return error('Incorrect email or password.', 401)
+    _login_failures.pop(key, None)
     _login('user', user['id'])
     return jsonify({'success': True, 'role': user['role']})
 
 
+@portal.route('/api/auth/reset-password', methods=['POST'])
+def reset_password():
+    """Forgotten password: the recovery code (shown at sign-up) sets a new one.
+    The code works once; a new one is returned."""
+    data = json_body()
+    role, email = text(data, 'role', 20), text(data, 'email', 200).lower()
+    password = str(data.get('new_password', ''))
+    if len(password) < MIN_PASSWORD:
+        return error(f'The new password must be at least {MIN_PASSWORD} characters.')
+    key = (request.remote_addr, 'reset', role, email)
+    if _login_paused(key):
+        return error('Too many wrong attempts. Please wait 5 minutes and try again.', 429)
+    db = get_db()
+    user = db.execute('SELECT * FROM users WHERE email = ? AND role = ?', (email, role)).fetchone()
+    code = re.sub(r'[\s-]', '', text(data, 'recovery_code', 40)).upper()
+    stored = user['recovery_hash'] if user else None
+    ok = check_password_hash(stored or _NO_ACCOUNT_HASH, code)
+    if not stored or not ok:
+        _login_failed(key)
+        return error('This email and recovery code don\'t match.', 401)
+    _login_failures.pop(key, None)
+    _login_failures.pop((request.remote_addr, role, email), None)
+    _set_password(db, user['id'], password)
+    recovery_code = _new_recovery_code(db, user['id'])
+    db.commit()
+    _login('user', user['id'])
+    return jsonify({'success': True, 'role': role, 'recovery_code': recovery_code})
+
+
+def _confirm_password(data):
+    """(user, None) if the logged-in person typed their current password, else (None, error response)."""
+    user = current_user()
+    if user is None:
+        return None, error('Please log in.', 401)
+    key = (request.remote_addr, 'confirm', user['id'])
+    if _login_paused(key):
+        return None, error('Too many wrong attempts. Please wait 5 minutes and try again.', 429)
+    if not check_password_hash(user['password_hash'], str(data.get('current_password', ''))):
+        _login_failed(key)
+        return None, error('Your current password is not correct.', 403)
+    _login_failures.pop(key, None)
+    return user, None
+
+
+@portal.route('/api/auth/change-password', methods=['POST'])
+def change_password():
+    data = json_body()
+    password = str(data.get('new_password', ''))
+    user, problem = _confirm_password(data)
+    if problem:
+        return problem
+    if len(password) < MIN_PASSWORD:
+        return error(f'The new password must be at least {MIN_PASSWORD} characters.')
+    db = get_db()
+    _set_password(db, user['id'], password, keep_session=session.get('login_session_id'))
+    db.commit()
+    return jsonify({'success': True})
+
+
+@portal.route('/api/auth/recovery-code', methods=['POST'])
+def new_recovery_code():
+    """A new recovery code for the logged-in account; the old one stops working."""
+    user, problem = _confirm_password(json_body())
+    if problem:
+        return problem
+    db = get_db()
+    recovery_code = _new_recovery_code(db, user['id'])
+    db.commit()
+    return jsonify({'success': True, 'recovery_code': recovery_code})
+
+
 @portal.route('/api/auth/patient/login', methods=['POST'])
 def patient_login():
-    data = request.json or {}
+    data = json_body()
     reg = text(data, 'registration_no', 60).upper()
     code = text(data, 'patient_code', 30).upper()
     access = text(data, 'access_code', 30).upper().replace(' ', '').replace('-', '')
+    key = (request.remote_addr, 'patient', reg, code)
+    if _login_paused(key):
+        return error('Too many wrong attempts. Please wait 5 minutes and try again.', 429)
     row = get_db().execute(
         'SELECT p.* FROM patients p JOIN users u ON u.id = p.doctor_id '
         'WHERE u.registration_no = ? AND p.patient_code = ?', (reg, code)).fetchone()
     # Same message whichever part is wrong, so details can't be guessed one at a time
-    if row is None or not check_password_hash(row['access_code_hash'], access):
+    ok = check_password_hash(row['access_code_hash'] if row else _NO_ACCOUNT_HASH, access)
+    if row is None or not ok:
+        _login_failed(key)
         return error('These details don\'t match. Check them with your doctor.', 401)
+    _login_failures.pop(key, None)
     _login('patient', row['id'])
     return jsonify({'success': True, 'role': 'patient'})
 
@@ -639,18 +788,28 @@ def doctor_overview():
     return jsonify({'doctor': user_dict(g.user), 'patients': patients, 'stats': stats})
 
 
-@portal.route('/api/doctor/patients', methods=['POST'])
-@require_role('doctor')
-def doctor_create_patient():
-    data = request.json or {}
+def _patient_details(data):
+    """((name, age, sex, contact), None) from the patient form, or (None, error response)."""
     name = text(data, 'name', 120)
     if not name:
-        return error('Please enter the patient\'s name.')
+        return None, error('Please enter the patient\'s name.')
     age = data.get('age')
     try:
         age = int(age) if age not in (None, '') else None
     except (TypeError, ValueError):
-        return error('Age must be a number.')
+        return None, error('Age must be a number.')
+    if age is not None and not 0 <= age <= 120:
+        return None, error('Age must be between 0 and 120.')
+    return (name, age, text(data, 'sex', 20), text(data, 'contact', 200)), None
+
+
+@portal.route('/api/doctor/patients', methods=['POST'])
+@require_role('doctor')
+def doctor_create_patient():
+    details, problem = _patient_details(json_body())
+    if problem:
+        return problem
+    name, age, sex, contact = details
     db = get_db()
     while True:
         patient_code = 'P-' + _random_code(6)
@@ -660,7 +819,7 @@ def doctor_create_patient():
     cur = db.execute(
         'INSERT INTO patients (patient_code, doctor_id, name, age, sex, contact, access_code_hash, created_at) '
         'VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-        (patient_code, g.user['id'], name, age, text(data, 'sex', 20), text(data, 'contact', 200),
+        (patient_code, g.user['id'], name, age, sex, contact,
          generate_password_hash(access_code), now()))
     db.commit()
     patient = db.execute('SELECT * FROM patients WHERE id = ?', (cur.lastrowid,)).fetchone()
@@ -678,14 +837,44 @@ def doctor_patient_detail(patient_id):
     db = get_db()
     evaluations = db.execute('SELECT * FROM evaluations WHERE patient_id = ? ORDER BY id DESC', (patient_id,)).fetchall()
     messages = db.execute('SELECT * FROM messages WHERE patient_id = ? ORDER BY id', (patient_id,)).fetchall()
-    db.execute("UPDATE messages SET read_at = ? WHERE patient_id = ? AND sender = 'patient' AND read_at IS NULL",
-               (now(), patient_id))
-    db.commit()
     return jsonify({
         'patient': patient_dict(patient),
         'evaluations': [evaluation_dict(e) for e in evaluations],
         'messages': [message_dict(m) for m in messages],
     })
+
+
+@portal.route('/api/doctor/patients/<int:patient_id>', methods=['PUT'])
+@require_role('doctor')
+def doctor_edit_patient(patient_id):
+    """Correct the patient's details. The Patient ID and access code stay the same."""
+    patient = own_patient_or_404(patient_id)
+    if patient is None:
+        return error('Patient not found.', 404)
+    details, problem = _patient_details(json_body())
+    if problem:
+        return problem
+    former = _json_or(patient['former_names'], [])
+    if details[0] != patient['name'] and patient['name'] not in former:
+        former.append(patient['name'])
+    db = get_db()
+    db.execute('UPDATE patients SET name = ?, age = ?, sex = ?, contact = ?, former_names = ? WHERE id = ?',
+               (*details, json.dumps(former), patient_id))
+    db.commit()
+    return jsonify({'success': True, 'patient': patient_dict(own_patient_or_404(patient_id))})
+
+
+@portal.route('/api/doctor/patients/<int:patient_id>/messages/read', methods=['POST'])
+@require_role('doctor')
+def doctor_read_messages(patient_id):
+    """Called when the doctor opens the Messages tab, not when the patient is merely selected."""
+    if own_patient_or_404(patient_id) is None:
+        return error('Patient not found.', 404)
+    db = get_db()
+    db.execute("UPDATE messages SET read_at = ? WHERE patient_id = ? AND sender = 'patient' AND read_at IS NULL",
+               (now(), patient_id))
+    db.commit()
+    return jsonify({'success': True})
 
 
 @portal.route('/api/doctor/patients/<int:patient_id>/reset-code', methods=['POST'])
@@ -697,6 +886,9 @@ def doctor_reset_code(patient_id):
     access_code = _random_code(6)
     db = get_db()
     db.execute('UPDATE patients SET access_code_hash = ? WHERE id = ?', (generate_password_hash(access_code), patient_id))
+    # Whoever is logged in with the old code is logged out
+    db.execute("UPDATE login_sessions SET logout_at = ?, ended_by = 'new access code' "
+               "WHERE account_type = 'patient' AND account_id = ? AND logout_at IS NULL", (now(), patient_id))
     db.commit()
     return jsonify({'success': True, 'access_code': access_code, 'patient_code': patient['patient_code'],
                     'registration_no': g.user['registration_no']})
@@ -760,7 +952,7 @@ def doctor_delete_patient(patient_id):
         return error('Patient not found.', 404)
     if not patient['archived_at']:
         return error('Archive the patient before deleting them.', 409)
-    typed = text(request.get_json(silent=True) or {}, 'confirm_patient_code', 30).upper()
+    typed = text(json_body(), 'confirm_patient_code', 30).upper()
     if typed != patient['patient_code']:
         return error(f'Type the Patient ID {patient["patient_code"]} exactly to confirm.')
     db = get_db()
@@ -791,7 +983,7 @@ def doctor_delete_evaluation(evaluation_id):
     evaluation = own_evaluation_or_404(evaluation_id)
     if evaluation is None:
         return error('Report not found.', 404)
-    if not (request.get_json(silent=True) or {}).get('confirm'):
+    if not (json_body()).get('confirm'):
         return error('Confirm that you want to delete this report permanently.')
     db = get_db()
     files = _delete_evaluations(db, [evaluation_id])
@@ -844,7 +1036,8 @@ def doctor_upload_evaluation(patient_id):
     pred = analysis['prediction']
     if pred is None:
         return error('No AI model is loaded on the server.', 503)
-    conversion['steps'].append(f'AI analysed {pred["evaluated_clips"]} clips spread across the recording')
+    conversion['engine'] = analysis['engine']
+    conversion['steps'].append(f'AI analysed {pred["evaluated_clips"]} clips spread across the recording (engine: {analysis["engine"]})')
 
     base = uuid.uuid4().hex
     stored = f'{base}{ext}'
@@ -896,8 +1089,11 @@ def _signal_window(e):
     fs = 200
     duration = len(arr) / fs
     try:
-        seconds = min(max(float(request.args.get('seconds', 10)), 1), SIGNAL_WINDOW_MAX_S)
-        start = min(max(float(request.args.get('start', 0)), 0), max(duration - 1, 0))
+        seconds, start = float(request.args.get('seconds', 10)), float(request.args.get('start', 0))
+        if not (math.isfinite(seconds) and math.isfinite(start)):
+            raise ValueError
+        seconds = min(max(seconds, 1), SIGNAL_WINDOW_MAX_S)
+        start = min(max(start, 0), max(duration - 1, 0))
     except ValueError:
         return error('start and seconds must be numbers.')
     a, b = int(start * fs), int(min(duration, start + seconds) * fs)
@@ -936,7 +1132,7 @@ def doctor_update_evaluation(evaluation_id):
     evaluation = own_evaluation_or_404(evaluation_id)
     if evaluation is None:
         return error('Report not found.', 404)
-    data = request.json or {}
+    data = json_body()
     released = bool(data.get('released', evaluation['released']))
     diagnosis = text(data, 'diagnosis', 4000) if 'diagnosis' in data else evaluation['diagnosis']
     if released and not diagnosis:
@@ -1074,7 +1270,7 @@ def doctor_share_evaluation(evaluation_id):
     if request.method == 'DELETE':
         db.execute("UPDATE evaluations SET shared = 0, shared_at = NULL, share_note = '' WHERE id = ?", (evaluation_id,))
     else:
-        data = request.json or {}
+        data = json_body()
         if not data.get('consent'):
             return error('Please confirm the patient has agreed to share their de-identified recording.')
         db.execute('UPDATE evaluations SET shared = 1, shared_at = ?, share_note = ? WHERE id = ?',
@@ -1089,7 +1285,7 @@ def doctor_send_message(patient_id):
     patient = own_patient_or_404(patient_id)
     if patient is None:
         return error('Patient not found.', 404)
-    body = text(request.json or {}, 'body', 4000)
+    body = text(json_body(), 'body', 4000)
     if not body:
         return error('Message is empty.')
     db = get_db()
@@ -1104,7 +1300,7 @@ def doctor_send_message(patient_id):
 def doctor_suggestions():
     db = get_db()
     if request.method == 'POST':
-        data = request.json or {}
+        data = json_body()
         title, body = text(data, 'title', 200), text(data, 'body', 6000)
         category = text(data, 'category', 60)
         if not title or not body:
@@ -1113,9 +1309,12 @@ def doctor_suggestions():
             category = 'Other'
         related = data.get('related_evaluation_id')
         if related not in (None, ''):
-            if own_evaluation_or_404(int(related)) is None:
+            try:
+                related = int(related)
+            except (TypeError, ValueError):
                 return error('That report does not belong to you.')
-            related = int(related)
+            if own_evaluation_or_404(related) is None:
+                return error('That report does not belong to you.')
         else:
             related = None
         db.execute(
@@ -1167,7 +1366,7 @@ def patient_send_message():
     if g.patient['removed_at']:
         return error('Your doctor has closed this record, so messages can no longer be sent here. '
                      'Please contact the clinic directly.', 409)
-    body = text(request.json or {}, 'body', 4000)
+    body = text(json_body(), 'body', 4000)
     if not body:
         return error('Message is empty.')
     db = get_db()
@@ -1194,13 +1393,16 @@ def developer_overview():
     cases = db.execute(
         """SELECT e.id, e.shared_at, e.share_note, e.total_clips, e.evaluated_clips, e.prob_ad, e.prob_control,
                   e.votes_ad, e.votes_control, e.avg_tar, e.slowing_index, e.dominant_frequency_hz,
-                  e.diagnosis, e.stored_filename, p.age, p.sex, u.name AS doctor_name, u.hospital AS doctor_hospital
+                  e.diagnosis, p.name AS patient_name, p.former_names, p.patient_code, p.age, p.sex, u.name AS doctor_name, u.hospital AS doctor_hospital
            FROM evaluations e JOIN patients p ON p.id = e.patient_id JOIN users u ON u.id = e.doctor_id
            WHERE e.shared = 1 ORDER BY e.shared_at DESC""").fetchall()
     shared_cases = []
     for c in cases:
         d = dict(c)
-        d.pop('stored_filename')
+        name = ' '.join([d.pop('patient_name'), *_json_or(d.pop('former_names'), [])])
+        code = d.pop('patient_code')
+        for field in ('diagnosis', 'share_note'):
+            d[field] = _hide_patient(d[field], name, code)
         d['file_type'] = 'csv'  # always the converted, header-free 16-channel signal
         shared_cases.append(d)
     stats = db.execute(
@@ -1214,6 +1416,12 @@ def developer_overview():
     return jsonify({'developer': user_dict(g.user), 'stats': dict(stats),
                     'suggestions': [suggestion_dict(s, include_doctor=True) for s in suggestions],
                     'statuses': SUGGESTION_STATUSES, 'shared_cases': shared_cases})
+
+
+def _hide_patient(value, name, code):
+    """Free text written by the doctor may still name the patient."""
+    words = [code] + [w for w in re.split(r'\W+', name) if len(w) > 2]
+    return re.sub(r'\b(' + '|'.join(re.escape(w) for w in words) + r')\b', '[patient]', value or '', flags=re.IGNORECASE)
 
 
 def _session_dict(r, now_ts):
@@ -1265,7 +1473,7 @@ def developer_update_suggestion(suggestion_id):
     s = db.execute('SELECT * FROM suggestions WHERE id = ?', (suggestion_id,)).fetchone()
     if s is None:
         return error('Suggestion not found.', 404)
-    data = request.json or {}
+    data = json_body()
     status = text(data, 'status', 30) or s['status']
     if status not in SUGGESTION_STATUSES:
         return error('Unknown status.')
@@ -1345,7 +1553,7 @@ def _subject_level(prob_ad, prob_control, votes_ad, votes_control, evaluated, to
 
 
 def _recording_summary(conversion):
-    return {k: conversion.get(k) for k in ('source_format', 'source_fs', 'duration_s', 'source_channels')}
+    return {k: conversion.get(k) for k in ('source_format', 'source_fs', 'duration_s', 'source_channels', 'engine')}
 
 
 def _evaluation_source(e, viewer):
@@ -1555,7 +1763,8 @@ def studio_upload():
         return error(f'The AI analysis failed: {e}')
     pred = analysis['prediction']
     if pred is not None:
-        conversion['steps'].append(f'AI analysed {pred["evaluated_clips"]} clips spread across the recording')
+        conversion['engine'] = analysis['engine']
+        conversion['steps'].append(f'AI analysed {pred["evaluated_clips"]} clips spread across the recording (engine: {analysis["engine"]})')
 
     signal_name = f'studio_{uuid.uuid4().hex}.signal.npy'
     np.save(os.path.join(_state['upload_dir'], signal_name), arr)

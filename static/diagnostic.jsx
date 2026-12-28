@@ -127,13 +127,40 @@ const RAW_ACCEPT = '.edf,.bdf,.gdf,.set,.cnt,.fif,.zip';
 const CSV_ACCEPT = '.csv,.tsv,.txt';
 const fmtDuration = (s) => {
   if (s === null || s === undefined) return '–';
-  const m = Math.floor(s / 60), sec = Math.round(s % 60);
+  const total = Math.round(s);
+  const m = Math.floor(total / 60), sec = total % 60;
   return m ? `${m} min ${String(sec).padStart(2, '0')} s` : `${sec} s`;
 };
 // Recording-level biomarkers win over the current clip's, which still feed the electrode map
 const mergeMetrics = (clip, recording) => {
   const rec = Object.fromEntries(Object.entries(recording || {}).filter(([, v]) => v !== null && v !== undefined));
-  return withMetricNames({ ...(clip || {}), ...rec });
+  return withMetricNames({ ...(clip || {}), ...rec, band_power: clip?.band_power });
+};
+
+// Theta/alpha ratio from which the server reports slowing
+const TAR_SLOWING = 1.3;
+const fixed = (v, digits = 2, empty = '–') => (typeof v === 'number' && Number.isFinite(v) ? v.toFixed(digits) : empty);
+// JSON reply, or an Error with the server's own message
+const getJson = async (url, opts) => {
+  const res = await fetch(url, opts);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || data.error) throw new Error(data.error || `The server could not answer (${res.status}).`);
+  return data;
+};
+// Report text built from the measured values, never from the verdict alone
+const interpretation = (level, m) => {
+  const ad = level.pred_label === 1;
+  const slowing = typeof m?.tar_global === 'number' ? m.tar_global >= TAR_SLOWING : null;
+  const unsure = verdictOf(level.prob_ad) === 'uncertain';
+  const parts = [unsure
+    ? `The model cannot tell the two groups apart in this recording (${Math.round(level.prob_ad * 100)}% Alzheimer's probability over ${level.evaluated_clips} clips). This close to 50% it is often wrong, so this is not a result in either direction.`
+    : `The model rates this recording as ${ad ? "more similar to the Alzheimer's group" : 'more similar to the healthy group'} (${Math.round(level.prob_ad * 100)}% Alzheimer's probability over ${level.evaluated_clips} clips).`];
+  if (slowing !== null) {
+    parts.push(`The theta/alpha ratio is ${m.tar_global.toFixed(2)}, ${slowing ? 'which points to slowing of the background rhythm' : `below the slowing threshold of ${TAR_SLOWING}`}${typeof m.dominant_peak_hz === 'number' ? `, with a dominant frequency of ${m.dominant_peak_hz.toFixed(1)} Hz` : ''}.`);
+    if (!unsure && slowing !== ad) parts.push('The biomarkers and the model do not point the same way, so read this result with extra care.');
+  }
+  parts.push('This is a screening aid, not a diagnosis. A qualified clinician must review it.');
+  return parts.join(' ');
 };
 
 // Display helpers (look only)
@@ -154,9 +181,37 @@ const heatColor = (t) => {
   return `rgb(${c[0]}, ${c[1]}, ${c[2]})`;
 };
 
+function Dialog({ label, className = '', onClose, children }) {
+  const ref = useRef(null);
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
+  useEffect(() => {
+    const before = document.activeElement;
+    ref.current.focus();
+    const onKey = (e) => {
+      if (e.key === 'Escape') { closeRef.current(); return; }
+      if (e.key !== 'Tab' || !ref.current) return;
+      const items = [...ref.current.querySelectorAll('a[href], button:not([disabled]), input:not(.hidden), select, [tabindex="0"]')];
+      if (!items.length) return;
+      const first = items[0], last = items[items.length - 1];
+      if (e.shiftKey && (document.activeElement === first || document.activeElement === ref.current)) { e.preventDefault(); last.focus(); }
+      else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+    };
+    document.addEventListener('keydown', onKey);
+    return () => { document.removeEventListener('keydown', onKey); if (before && before.focus) before.focus(); };
+  }, []);
+  return (
+    <div ref={ref} role="dialog" aria-modal="true" aria-label={label} tabIndex={-1}
+      className={`fixed inset-0 z-50 modal-scrim flex items-center justify-center p-4 sm:p-6 overflow-y-auto focus:outline-none ${className}`}>
+      {children}
+    </div>
+  );
+}
+
 function DiagnosticStudio() {
-  const [modelStatus, setModelStatus] = useState({ loaded: true, params: '1.20M Params', name: 'LEADv2 Backbone' });
+  const [modelStatus, setModelStatus] = useState({ loaded: null, params: 'Checking…', name: 'LEADv2' });
   const [patients, setPatients] = useState([]);
+  const [engine, setEngine] = useState(null); // the running AI engine (see the AI Engine page)
   const [selectedSubjectId, setSelectedSubjectId] = useState(1);
   const [selectedClipIdx, setSelectedClipIdx] = useState(0);
   const [totalClips, setTotalClips] = useState(1);
@@ -183,6 +238,8 @@ function DiagnosticStudio() {
   const [uploadBusy, setUploadBusy] = useState(false);
   const [uploadResult, setUploadResult] = useState(null);
   const [sourceError, setSourceError] = useState('');
+  const [windowInfo, setWindowInfo] = useState({ fs: 200, seconds: 1 });
+  const [report, setReport] = useState(null); // values frozen when the report opens
 
   const canvasRef = useRef(null);
   const sweepAnimRef = useRef(null);
@@ -200,6 +257,11 @@ function DiagnosticStudio() {
   const gainScaleRef = useRef(1.0);
   const highlightedChannelRef = useRef(null);
   const activeSourceRef = useRef(null);
+  const clipRequestRef = useRef(0);      // only the newest clip request may draw
+  const inferenceRequestRef = useRef(0); // only the newest prediction may show
+  const windowSecondsRef = useRef(1);
+  const clipPendingRef = useRef(false);  // Live waits for the clip before asking for the next one
+  const clipErrorRef = useRef('');
 
   // Keep refs in sync with state for animation loop
   useEffect(() => { isSweepingRef.current = isSweeping; }, [isSweeping]);
@@ -293,21 +355,29 @@ function DiagnosticStudio() {
     };
   }, []);
 
+  const cohort = engine?.cohort || 'APAVA';
+  const savedEngine = dataSourceMode === 'mine' ? activeSource?.recording?.engine : null;
+  const savedByOtherEngine = savedEngine && engine && savedEngine !== engine.label ? savedEngine : null;
+  const firstAdSubject = patients.find(p => p.label === 1)?.subject_id ?? 1;
+
   // API Calls
   const fetchModelStatus = async () => {
     try {
       const res = await fetch('/api/status');
       const data = await res.json();
+      setEngine(data.engine || null);
       if (data.model_loaded) {
         setModelStatus({
           loaded: true,
           params: `${(data.model_meta.total_params / 1e6).toFixed(2)}M Params`,
-          name: `LEADv2 (${data.model_meta.d_model}d, ${data.model_meta.e_layers}L)`
+          name: data.engine?.custom ? data.engine.name : `LEADv2 (${data.model_meta.d_model}d, ${data.model_meta.e_layers}L)`
         });
         channelNamesRef.current = data.channels || Object.keys(ELECTRODE_COORDS_2D);
+      } else {
+        setModelStatus({ loaded: false, params: 'Not loaded', name: 'LEADv2' });
       }
     } catch (e) {
-      console.error(e);
+      setModelStatus({ loaded: false, params: 'Server offline', name: 'LEADv2' });
     }
   };
 
@@ -317,10 +387,13 @@ function DiagnosticStudio() {
       const data = await res.json();
       if (data.patients && data.patients.length > 0) {
         setPatients(data.patients);
-        if (loadFirst) loadPatientClip(data.patients[0].subject_id, 0);
+        setSelectedSubjectId(data.patients[0].subject_id);
+        if (loadFirst) {
+          loadPatientClip(data.patients[0].subject_id, 0, true);
+        }
       }
     } catch (e) {
-      console.error(e);
+      setSourceError('Could not reach the server. Is app.py running?');
     }
   };
 
@@ -329,58 +402,67 @@ function DiagnosticStudio() {
       const res = await fetch('/api/sample-datasets');
       const data = await res.json();
       if (data.samples) {
-        setSampleFiles(data.samples);
+        // The blank template has no signal to show; it stays a download in the upload window
+        setSampleFiles(data.samples.filter(s => !/template/i.test(s.id)));
       }
     } catch (e) {
       console.error(e);
     }
   };
 
-  const loadPatientClip = async (sid, clipIdx) => {
-    try {
-      const res = await fetch(`/api/eeg-sample?subject_id=${sid}&clip_idx=${clipIdx}`);
-      const data = await res.json();
-      currentTracesRef.current = data.traces;
-      channelNamesRef.current = data.channels;
-      setChannelPowers(data.channel_powers || []);
-      setTotalClips(data.total_clips || 1);
-      setSelectedClipIdx(clipIdx);
-      if (data.spectral_metrics) setSpectralMetrics(withMetricNames(data.spectral_metrics));
-      drawWaveforms();
-      triggerInference(sid);
-    } catch (e) {
-      console.error(e);
-    }
+  const clearResult = () => {
+    inferenceRequestRef.current += 1;
+    setIsAnalyzing(false);
+    setPrediction(null);
+    setSpectralMetrics(null);
+    setSourceError('');
   };
 
-  const loadSampleFile = async (filename, clipIdx) => {
+  // Shows one clip. `current` is false when a newer request was made meanwhile.
+  const showClip = async (url, metricsOf = (d) => withMetricNames(d.spectral_metrics)) => {
+    const request = ++clipRequestRef.current;
+    clipPendingRef.current = true;
+    let data;
     try {
-      const res = await fetch(`/api/load-sample?filename=${filename}&clip_idx=${clipIdx}`);
-      const data = await res.json();
-      currentTracesRef.current = data.traces;
-      channelNamesRef.current = data.channels;
-      setChannelPowers(data.channel_powers || []);
-      setTotalClips(data.total_clips || 1);
-      setSelectedClipIdx(clipIdx);
-      if (data.spectral_metrics) setSpectralMetrics(withMetricNames(data.spectral_metrics));
-      if (data.prediction) {
-        setPrediction({
-          subject_level: {
-            pred_label: data.prediction.pred_label,
-            pred_diagnosis: data.prediction.pred_diagnosis,
-            prob_ad: data.prediction.prob_ad,
-            confidence: data.prediction.confidence,
-            evaluated_clips: data.total_clips,
-            votes_ad: data.prediction.pred_label === 1 ? data.total_clips : 0,
-            votes_control: data.prediction.pred_label === 0 ? data.total_clips : 0,
-            consensus_ratio: 100.0
-          }
-        });
-      }
-      drawWaveforms();
+      data = await getJson(url);
+      if (!data.traces) throw new Error('This recording has no signal to show.');
     } catch (e) {
-      console.error(e);
+      if (request !== clipRequestRef.current) return { current: false, data: null };
+      clipPendingRef.current = false;
+      clipErrorRef.current = e.message;
+      setSourceError(e.message);
+      return { current: true, data: null };
     }
+    if (request !== clipRequestRef.current) return { current: false, data: null };
+    clipPendingRef.current = false;
+    currentTracesRef.current = data.traces;
+    if (data.channels) channelNamesRef.current = data.channels;
+    const clip = data.clip_idx ?? 0;
+    const clips = data.total_clips || 1;
+    activeClipIdxRef.current = clip;
+    totalClipsRef.current = clips;
+    windowSecondsRef.current = data.duration_seconds || 1;
+    setWindowInfo({ fs: data.sampling_rate || 200, seconds: data.duration_seconds || 1 });
+    setChannelPowers(data.channel_powers || []);
+    setTotalClips(clips);
+    setSelectedClipIdx(clip);
+    setSpectralMetrics(metricsOf(data));
+    setSourceError(prev => (prev === clipErrorRef.current ? '' : prev));
+    drawWaveforms();
+    return { current: true, data };
+  };
+
+  // `fresh` = another subject was opened: clear the old result and run the model
+  const loadPatientClip = async (sid, clipIdx, fresh = false) => {
+    if (fresh) clearResult();
+    const { current, data } = await showClip(`/api/eeg-sample?subject_id=${sid}&clip_idx=${clipIdx}`);
+    if (fresh && current && data) triggerInference(sid);
+  };
+
+  const loadSampleFile = async (filename, clipIdx, fresh = false) => {
+    if (fresh) clearResult();
+    const { data } = await showClip(`/api/load-sample?filename=${encodeURIComponent(filename)}&clip_idx=${clipIdx}`);
+    if (data?.prediction) setPrediction({ subject_level: data.prediction });
   };
 
   // --- The account's own data ---
@@ -405,35 +487,22 @@ function DiagnosticStudio() {
           if (res.ok) openMySource(data.source);
           else throw new Error(data.error || 'Recording not found.');
         } catch (e) {
+          await fetchPatients();
           setSourceError(session.role
-            ? `${e.message} Showing the APAVA cohort instead.`
-            : 'Log in to open this recording. Showing the APAVA cohort instead.');
-          loadPatientClip(1, 0);
+            ? `${e.message} Showing the study cohort instead.`
+            : 'Log in to open this recording. Showing the study cohort instead.');
         }
       }
     }
   };
 
-  const loadMyClip = async (src, clipIdx) => {
-    try {
-      const res = await fetch(`/api/studio/clip?source=${src.source}&id=${src.id}&clip_idx=${clipIdx}`);
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Could not load the recording.');
-      if (activeSourceRef.current?.key !== src.key) return; // another source was opened meanwhile
-      currentTracesRef.current = data.traces;
-      channelNamesRef.current = data.channels;
-      setChannelPowers(data.channel_powers || []);
-      setTotalClips(data.total_clips || 1);
-      setSelectedClipIdx(data.clip_idx);
-      setSpectralMetrics(mergeMetrics(data.spectral_metrics, src.spectral_metrics));
-      drawWaveforms();
-    } catch (e) {
-      setSourceError(e.message);
-    }
-  };
+  const loadMyClip = (src, clipIdx) => showClip(
+    `/api/studio/clip?source=${src.source}&id=${src.id}&clip_idx=${clipIdx}`,
+    (d) => mergeMetrics(d.spectral_metrics, src.spectral_metrics));
 
   const openMySource = (src) => {
     setSourceError('');
+    clearResult();
     activeSourceRef.current = src;
     dataSourceModeRef.current = 'mine';
     setActiveSource(src);
@@ -449,19 +518,19 @@ function DiagnosticStudio() {
   const refreshMyResult = async () => {
     const src = activeSourceRef.current;
     if (!src) return;
+    const request = ++inferenceRequestRef.current;
     setIsAnalyzing(true);
     try {
-      const res = await fetch(`/api/studio/source?source=${src.source}&id=${src.id}`);
-      const data = await res.json();
-      if (res.ok) {
-        activeSourceRef.current = data.source;
-        setActiveSource(data.source);
-        setPrediction(data.source.prediction ? { subject_level: data.source.prediction } : null);
-      }
+      const data = await getJson(`/api/studio/source?source=${src.source}&id=${src.id}`);
+      if (request !== inferenceRequestRef.current) return;
+      activeSourceRef.current = data.source;
+      setActiveSource(data.source);
+      setPrediction(data.source.prediction ? { subject_level: data.source.prediction } : null);
+      setSourceError('');
     } catch (e) {
-      console.error(e);
+      if (request === inferenceRequestRef.current) setSourceError(e.message);
     } finally {
-      setIsAnalyzing(false);
+      if (request === inferenceRequestRef.current) setIsAnalyzing(false);
     }
   };
 
@@ -475,31 +544,46 @@ function DiagnosticStudio() {
     }
   };
 
+  // Reads the refs, so the live sweep and the buttons always use the open recording
   const loadClipForMode = (clipIdx) => {
-    if (dataSourceMode === 'apava') loadPatientClip(selectedSubjectId, clipIdx);
-    else if (dataSourceMode === 'mine' && activeSourceRef.current) loadMyClip(activeSourceRef.current, clipIdx);
-    else loadSampleFile(selectedSampleFile, clipIdx);
+    if (dataSourceModeRef.current === 'apava') loadPatientClip(selectedSubjectIdRef.current, clipIdx);
+    else if (dataSourceModeRef.current === 'mine') { if (activeSourceRef.current) loadMyClip(activeSourceRef.current, clipIdx); }
+    else loadSampleFile(selectedSampleFileRef.current, clipIdx);
+  };
+  const loadClipRef = useRef(loadClipForMode);
+  loadClipRef.current = loadClipForMode;
+  const stepClip = (step) => {
+    const next = selectedClipIdx + step;
+    if (next < 0 || next >= totalClips) return;
+    sweepProgressRef.current = 0; // Live restarts from the clip that was picked
+    loadClipForMode(next);
   };
 
   const leaveMyData = () => {
+    activeSourceRef.current = null;
+    sweepProgressRef.current = 0;
     if (window.location.search) window.history.replaceState(null, '', '/studio');
   };
 
   const triggerInference = async (sid = selectedSubjectId) => {
+    const request = ++inferenceRequestRef.current;
     setIsAnalyzing(true);
     try {
-      const res = await fetch('/api/predict', {
+      const data = await getJson('/api/predict', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ subject_id: sid })
       });
-      const data = await res.json();
+      if (request !== inferenceRequestRef.current) return;
+      if (!data.subject_level) throw new Error('The model did not return a result.');
       setPrediction(data);
-      if (data.spectral_metrics) setSpectralMetrics(withMetricNames(data.spectral_metrics));
+      setSourceError(prev => (prev.startsWith('The AI analysis failed') ? '' : prev));
     } catch (e) {
-      console.error(e);
+      if (request !== inferenceRequestRef.current) return;
+      setPrediction(null); // never leave an old or empty verdict on screen
+      setSourceError(`The AI analysis failed: ${e.message}`);
     } finally {
-      setIsAnalyzing(false);
+      if (request === inferenceRequestRef.current) setIsAnalyzing(false);
     }
   };
 
@@ -535,6 +619,19 @@ function DiagnosticStudio() {
     }
   };
 
+  const openReport = () => {
+    const level = prediction?.subject_level;
+    if (!level) return;
+    setReport({
+      subject: dataSourceMode === 'apava' ? `Subject #${selectedSubjectId} (${cohort})` : sourceLabel,
+      level,
+      metrics: spectralMetrics,
+      scope: dataSourceMode === 'mine' ? 'whole recording' : `clip ${selectedClipIdx + 1} of ${totalClips}`,
+      created: new Date().toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }),
+    });
+    setShowReportModal(true);
+  };
+
   const openUploadModal = () => {
     setUploadStatus('');
     setUploadResult(null);
@@ -545,51 +642,16 @@ function DiagnosticStudio() {
   const startSweepLoop = () => {
     if (sweepAnimRef.current) cancelAnimationFrame(sweepAnimRef.current);
 
-    const animate = () => {
+    let last = performance.now();
+    const animate = (now) => {
+      const elapsed = Math.min(100, Math.max(0, now - last)); // a hidden tab doesn't skip ahead
+      last = now;
       if (isSweepingRef.current) {
-        sweepProgressRef.current += 0.0055; // ~1.0 second per pass at 60fps
-
+        sweepProgressRef.current += elapsed / 1000 / (windowSecondsRef.current || 1);
         if (sweepProgressRef.current >= 1.0) {
           sweepProgressRef.current = 0.0;
-          // Loop and advance to next clip in real-time
-          const maxClips = totalClipsRef.current || 1;
-          const nextClip = (activeClipIdxRef.current + 1) % maxClips;
-          activeClipIdxRef.current = nextClip;
-          setSelectedClipIdx(nextClip);
-
-          // Fetch next clip without reloading model status
-          if (dataSourceModeRef.current === 'mine') {
-            const src = activeSourceRef.current;
-            if (src) {
-              fetch(`/api/studio/clip?source=${src.source}&id=${src.id}&clip_idx=${nextClip}`)
-                .then(r => r.json())
-                .then(d => {
-                  if (!d.traces || activeSourceRef.current?.key !== src.key) return;
-                  currentTracesRef.current = d.traces;
-                  setChannelPowers(d.channel_powers || []);
-                  setSpectralMetrics(mergeMetrics(d.spectral_metrics, src.spectral_metrics));
-                })
-                .catch(console.error);
-            }
-          } else if (dataSourceModeRef.current === 'apava') {
-            fetch(`/api/eeg-sample?subject_id=${selectedSubjectIdRef.current}&clip_idx=${nextClip}`)
-              .then(r => r.json())
-              .then(d => {
-                currentTracesRef.current = d.traces;
-                setChannelPowers(d.channel_powers || []);
-                if (d.spectral_metrics) setSpectralMetrics(withMetricNames(d.spectral_metrics));
-              })
-              .catch(console.error);
-          } else {
-            fetch(`/api/load-sample?filename=${selectedSampleFileRef.current}&clip_idx=${nextClip}`)
-              .then(r => r.json())
-              .then(d => {
-                currentTracesRef.current = d.traces;
-                setChannelPowers(d.channel_powers || []);
-                if (d.spectral_metrics) setSpectralMetrics(withMetricNames(d.spectral_metrics));
-              })
-              .catch(console.error);
-          }
+          const clips = totalClipsRef.current || 1;
+          if (clips > 1 && !clipPendingRef.current) loadClipRef.current((activeClipIdxRef.current + 1) % clips);
         }
       }
 
@@ -621,7 +683,7 @@ function DiagnosticStudio() {
 
     const traces = currentTracesRef.current;
     if (!traces || Object.keys(traces).length === 0) {
-      ctx.fillStyle = 'rgba(255, 255, 255, 0.4)';
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.7)';
       ctx.font = '500 12px Inter, sans-serif';
       ctx.textAlign = 'center';
       ctx.fillText('Loading 16-channel recording…', width / 2, height / 2);
@@ -778,7 +840,7 @@ function DiagnosticStudio() {
       ctx.shadowBlur = 0;
 
       // 3. Time badge
-      const timeMs = Math.round(sweepProgressRef.current * 1000);
+      const timeMs = Math.round(sweepProgressRef.current * 1000 * (windowSecondsRef.current || 1));
       const label = `${timeMs} ms`;
       ctx.font = '600 9px Inter, sans-serif';
       const tw = ctx.measureText(label).width + 12;
@@ -795,7 +857,10 @@ function DiagnosticStudio() {
 
   // Radial Gauge Calculations
   const adProb = prediction?.subject_level?.prob_ad ? Math.round(prediction.subject_level.prob_ad * 100) : 0;
-  const isAD = prediction?.subject_level?.pred_label === 1;
+  const verdict = verdictOf(prediction?.subject_level?.prob_ad ?? 0);
+  const tar = spectralMetrics?.tar_global;
+  const isSlowing = typeof tar === 'number' && tar >= TAR_SLOWING;
+  const bandPower = spectralMetrics?.band_power;
   const radius = 45;
   const circumference = 2 * Math.PI * radius;
   const strokeDashoffset = circumference - (adProb / 100) * circumference;
@@ -817,10 +882,10 @@ function DiagnosticStudio() {
   const loginNext = encodeURIComponent(window.location.pathname + window.location.search);
 
   return (
-    <div className="studio relative min-h-screen text-white font-sans antialiased overflow-x-hidden">
+    <div className={`studio ${showReportModal ? 'report-open' : ''} relative min-h-screen text-white font-sans antialiased overflow-x-hidden`}>
 
       {/* Background Video */}
-      <div className="studio-bg" aria-hidden="true">
+      <div className="studio-bg" aria-hidden="true" style={{ background: "radial-gradient(ellipse 20% 24% at 54% 30%, rgba(190, 24, 48, 0.55) 0%, transparent 75%), radial-gradient(ellipse 42% 62% at 56% 52%, rgba(24, 40, 150, 0.6) 0%, transparent 78%), #04050c" }}>
         <video
           autoPlay
           loop
@@ -857,20 +922,20 @@ function DiagnosticStudio() {
                 </div>
                 <div className="min-w-0">
                   <h1 className="text-[15px] font-semibold tracking-tight text-white leading-tight truncate">Diagnostic Studio</h1>
-                  <div className="text-[11px] text-white/55 leading-tight truncate">16-channel scalp EEG · Alzheimer's screening</div>
+                  <div className="text-[11px] text-white/70 leading-tight truncate">16-channel scalp EEG · Alzheimer's screening</div>
                 </div>
               </div>
             </div>
 
             <div className="flex items-center gap-2">
-              <div className="hidden md:inline-flex items-center gap-2 h-9 px-3.5 rounded-full bg-white/[0.06] border border-white/10 text-[11px] text-white/65">
+              <div className="hidden md:inline-flex flex-shrink-0 whitespace-nowrap items-center gap-2 h-9 px-3.5 rounded-full bg-white/[0.06] border border-white/10 text-[11px] text-white/75">
                 <span className="relative flex h-2 w-2">
-                  <span className={`absolute inline-flex h-full w-full rounded-full opacity-60 ${modelStatus.loaded ? 'bg-emerald-400 animate-ping' : 'bg-white/30'}`} />
-                  <span className={`relative inline-flex h-2 w-2 rounded-full ${modelStatus.loaded ? 'bg-emerald-400' : 'bg-white/40'}`} />
+                  <span className={`absolute inline-flex h-full w-full rounded-full opacity-60 ${modelStatus.loaded ? 'bg-emerald-400 animate-ping' : modelStatus.loaded === false ? 'bg-rose-400' : 'bg-white/30'}`} />
+                  <span className={`relative inline-flex h-2 w-2 rounded-full ${modelStatus.loaded ? 'bg-emerald-400' : modelStatus.loaded === false ? 'bg-rose-400' : 'bg-white/40'}`} />
                 </span>
                 <span className="font-medium text-white/90">{modelStatus.name}</span>
-                <span className="text-white/40">·</span>
-                <span>{modelStatus.params}</span>
+                <span className="hidden xl:inline text-white/65">·</span>
+                <span className="hidden xl:inline">{modelStatus.params}</span>
               </div>
 
               {account === null && (
@@ -884,16 +949,16 @@ function DiagnosticStudio() {
                     {(account.name || '?').trim().charAt(0).toUpperCase()}
                   </span>
                   <span className="hidden lg:inline truncate">{account.name}</span>
-                  <span className="hidden sm:inline text-white/45">{ROLE_LABELS[account.role] || ''}</span>
+                  <span className="hidden sm:inline text-white/65">{ROLE_LABELS[account.role] || ''}</span>
                 </a>
               )}
 
-              <button onClick={() => setShowReportModal(true)} className="btn-soft" title="Export Clinical Diagnostic Summary">
+              <button onClick={openReport} disabled={!prediction?.subject_level} className="btn-soft disabled:opacity-40 disabled:cursor-not-allowed" title={prediction?.subject_level ? 'Export the diagnostic summary' : 'Run the AI first'} aria-label="Export report">
                 <Printer className="h-3.5 w-3.5" />
                 <span className="hidden sm:inline">Export report</span>
               </button>
 
-              <button onClick={openUploadModal} className="btn-soft" title="Upload your own EEG data (raw recording or CSV)">
+              <button onClick={openUploadModal} className="btn-soft" aria-label="Upload" title="Upload your own EEG data (raw recording or CSV)">
                 <UploadCloud className="h-3.5 w-3.5" />
                 <span className="hidden sm:inline">Upload</span>
               </button>
@@ -906,9 +971,9 @@ function DiagnosticStudio() {
       <main className="relative px-4 sm:px-6 lg:px-8 py-6 max-w-[1400px] mx-auto space-y-5">
 
         {sourceError && (
-          <div className="glass-card px-5 py-3 text-xs text-amber-200 flex items-center justify-between gap-3">
+          <div role="alert" className="glass-card px-5 py-3 text-xs text-amber-200 flex items-center justify-between gap-3">
             <span>{sourceError}</span>
-            {account === null && <a href={`/login?next=${loginNext}`} className="btn-soft">Log in</a>}
+            {account === null && /log in/i.test(sourceError) && <a href={`/login?next=${loginNext}`} className="btn-soft">Log in</a>}
           </div>
         )}
 
@@ -927,10 +992,10 @@ function DiagnosticStudio() {
                   {activeSource.patient
                     ? <>{activeSource.patient.name} <span className="font-mono text-indigo-200/90 font-medium">{activeSource.patient.code}</span> · Report #{activeSource.id}</>
                     : activeSource.source === 'evaluation'
-                      ? <>Recorded {activeSource.created_at?.slice(0, 10)}{activeSource.doctor_name ? ` · reviewed by ${activeSource.doctor_name}` : ''}</>
+                      ? <>Uploaded {activeSource.created_at?.slice(0, 10)}{activeSource.doctor_name ? ` · reviewed by ${activeSource.doctor_name}` : ''}</>
                       : activeSource.filename}
                 </div>
-                <div className="text-[11px] text-white/50 mt-0.5 flex flex-wrap gap-x-3">
+                <div className="text-[11px] text-white/70 mt-0.5 flex flex-wrap gap-x-3">
                   {activeSource.filename && activeSource.source === 'evaluation' && <span className="font-mono truncate max-w-[240px]">{activeSource.filename}</span>}
                   {activeSource.recording?.source_format && <span>{activeSource.recording.source_format}</span>}
                   <span>{fmtDuration(activeSource.recording?.duration_s)}</span>
@@ -962,20 +1027,20 @@ function DiagnosticStudio() {
         {/* Top Control Bar */}
         <div className="glass-card px-4 py-3.5 sm:px-5 flex flex-wrap items-center justify-between gap-3">
 
-          <div className="flex flex-wrap items-center gap-3">
+          <div className="flex flex-wrap items-center gap-3 min-w-0 max-w-full">
             {/* Cohort Selector */}
             <div className="seg">
               <button
-                onClick={() => { leaveMyData(); setDataSourceMode('apava'); loadPatientClip(selectedSubjectId, 0); }}
+                onClick={() => { leaveMyData(); setDataSourceMode('apava'); loadPatientClip(selectedSubjectId, 0, true); }}
                 className={`seg-btn ${dataSourceMode === 'apava' ? 'seg-btn-active' : ''}`}
               >
-                APAVA cohort <span className="seg-count">23</span>
+                <span className="max-w-[180px] truncate">{cohort === 'APAVA' ? 'APAVA cohort' : cohort}</span> <span className="seg-count">{patients.length || '…'}</span>
               </button>
               <button
-                onClick={() => { leaveMyData(); setDataSourceMode('sample'); loadSampleFile(selectedSampleFile, 0); }}
+                onClick={() => { leaveMyData(); setDataSourceMode('sample'); loadSampleFile(selectedSampleFile, 0, true); }}
                 className={`seg-btn ${dataSourceMode === 'sample' ? 'seg-btn-active' : ''}`}
               >
-                Samples <span className="seg-count">5</span>
+                Samples <span className="seg-count">{sampleFiles.length || 4}</span>
               </button>
               {account && (
                 <button
@@ -994,16 +1059,16 @@ function DiagnosticStudio() {
 
             {/* Subject / Sample Dropdown */}
             {dataSourceMode === 'apava' ? (
-              <label className="field-pill">
+              <label className="field-pill min-w-0 max-w-full">
                 <span className="field-pill-label">Subject</span>
                 <select
                   value={selectedSubjectId}
                   onChange={(e) => {
                     const sid = parseInt(e.target.value);
                     setSelectedSubjectId(sid);
-                    loadPatientClip(sid, 0);
+                    loadPatientClip(sid, 0, true);
                   }}
-                  className="field-pill-select"
+                  className="field-pill-select min-w-0"
                 >
                   {patients.map(p => (
                     <option key={p.subject_id} value={p.subject_id}>
@@ -1013,7 +1078,7 @@ function DiagnosticStudio() {
                 </select>
               </label>
             ) : dataSourceMode === 'mine' ? (
-              <label className="field-pill">
+              <label className="field-pill min-w-0 max-w-full">
                 <span className="field-pill-label">Recording</span>
                 <select
                   value={activeSource?.key || ''}
@@ -1021,7 +1086,7 @@ function DiagnosticStudio() {
                     const src = mySources.find(s => s.key === e.target.value);
                     if (src) openMySource(src);
                   }}
-                  className="field-pill-select"
+                  className="field-pill-select min-w-0"
                 >
                   {activeSource && !mySources.some(s => s.key === activeSource.key) && (
                     <option value={activeSource.key}>{activeSource.label}</option>
@@ -1034,15 +1099,15 @@ function DiagnosticStudio() {
                 </select>
               </label>
             ) : (
-              <label className="field-pill">
+              <label className="field-pill min-w-0 max-w-full">
                 <span className="field-pill-label">Sample</span>
                 <select
                   value={selectedSampleFile}
                   onChange={(e) => {
                     setSelectedSampleFile(e.target.value);
-                    loadSampleFile(e.target.value, 0);
+                    loadSampleFile(e.target.value, 0, true);
                   }}
-                  className="field-pill-select"
+                  className="field-pill-select min-w-0"
                 >
                   {sampleFiles.map(s => (
                     <option key={s.id} value={s.id}>{s.title}</option>
@@ -1057,24 +1122,24 @@ function DiagnosticStudio() {
                 onClick={() => {
                   leaveMyData();
                   setDataSourceMode('apava');
-                  setSelectedSubjectId(1);
-                  loadPatientClip(1, 0);
+                  setSelectedSubjectId(firstAdSubject);
+                  loadPatientClip(firstAdSubject, 0, true);
                 }}
                 className="quick-chip"
-                title="Jump to Subject 1 (Alzheimer's Patient)"
+                title={`Jump to Subject ${firstAdSubject} (Alzheimer's Patient)`}
               >
                 <span className="h-1.5 w-1.5 rounded-full bg-rose-500" />
-                Subject 1 · AD
+                Subject {firstAdSubject} · AD
               </button>
               <button
                 onClick={() => {
                   leaveMyData();
                   setDataSourceMode('sample');
                   setSelectedSampleFile('sample_4_synthetic_healthy_rhythm.csv');
-                  loadSampleFile('sample_4_synthetic_healthy_rhythm.csv', 0);
+                  loadSampleFile('sample_4_synthetic_healthy_rhythm.csv', 0, true);
                 }}
                 className="quick-chip"
-                title="Jump to Healthy Control (Sample 4, 10.0 Hz Alpha)"
+                title="Jump to the synthetic healthy rhythm (Sample 4)"
               >
                 <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
                 Healthy · HC
@@ -1086,30 +1151,20 @@ function DiagnosticStudio() {
           <div className="flex items-center gap-2.5">
             <div className="stepper">
               <button
-                onClick={() => {
-                  if (selectedClipIdx > 0) {
-                    const nextIdx = selectedClipIdx - 1;
-                    setSelectedClipIdx(nextIdx);
-                    loadClipForMode(nextIdx);
-                  }
-                }}
+                onClick={() => stepClip(-1)}
+                disabled={selectedClipIdx <= 0}
                 className="stepper-btn"
                 aria-label="Previous clip"
               >
                 <svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round"><polyline points="15 18 9 12 15 6" /></svg>
               </button>
               <div className="px-2 text-center leading-tight">
-                <div className="text-[9px] uppercase tracking-[0.12em] text-white/40">Clip</div>
-                <div className="text-xs font-semibold tabular-nums text-white/90">{selectedClipIdx + 1}<span className="text-white/40 font-normal"> / {totalClips}</span></div>
+                <div className="text-[9px] uppercase tracking-[0.12em] text-white/65">Clip</div>
+                <div className="text-xs font-semibold tabular-nums text-white/90">{selectedClipIdx + 1}<span className="text-white/65 font-normal"> / {totalClips}</span></div>
               </div>
               <button
-                onClick={() => {
-                  if (selectedClipIdx < totalClips - 1) {
-                    const nextIdx = selectedClipIdx + 1;
-                    setSelectedClipIdx(nextIdx);
-                    loadClipForMode(nextIdx);
-                  }
-                }}
+                onClick={() => stepClip(1)}
+                disabled={selectedClipIdx >= totalClips - 1}
                 className="stepper-btn"
                 aria-label="Next clip"
               >
@@ -1135,7 +1190,7 @@ function DiagnosticStudio() {
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
 
           {/* Left Column: 16-Channel EEG */}
-          <div className="lg:col-span-7 glass-card p-4 sm:p-5 flex flex-col h-[680px]">
+          <div className="lg:col-span-7 min-w-0 glass-card p-4 sm:p-5 flex flex-col min-h-[680px] lg:h-[680px]">
 
             {/* Header with Filters & Controls */}
             <div className="flex flex-wrap items-center justify-between gap-3 mb-3.5">
@@ -1145,7 +1200,7 @@ function DiagnosticStudio() {
                 </div>
                 <div>
                   <h3 className="text-sm font-semibold text-white leading-tight">Scalp EEG</h3>
-                  <div className="text-[11px] text-white/55 leading-tight">{sourceLabel} · 1.0 s window</div>
+                  <div className="text-[11px] text-white/70 leading-tight">{sourceLabel} · {windowInfo.seconds.toFixed(1)} s window</div>
                 </div>
               </div>
 
@@ -1154,7 +1209,7 @@ function DiagnosticStudio() {
                 <div className="stepper">
                   <button onClick={() => handleGainChange(0.77)} className="stepper-btn font-semibold" title="Zoom Out Waveforms">−</button>
                   <div className="px-1.5 text-center leading-tight min-w-[44px]">
-                    <div className="text-[9px] uppercase tracking-[0.12em] text-white/40">Gain</div>
+                    <div className="text-[9px] uppercase tracking-[0.12em] text-white/65">Gain</div>
                     <div className="text-xs font-semibold tabular-nums text-white/90">{gainScale.toFixed(1)}×</div>
                   </div>
                   <button onClick={() => handleGainChange(1.3)} className="stepper-btn font-semibold" title="Zoom In Waveforms">+</button>
@@ -1207,9 +1262,9 @@ function DiagnosticStudio() {
             <div className="mt-3 grid grid-cols-2 sm:grid-cols-5 gap-2">
               {[
                 ['Montage', '10–20'],
-                ['Sampling', '200 Hz'],
+                ['Sampling', `${windowInfo.fs} Hz`],
                 ['Channels', `${visibleChannelCount} shown`],
-                ['Window', '1.0 s'],
+                ['Window', `${windowInfo.seconds.toFixed(1)} s`],
                 ['Clip', `${selectedClipIdx + 1} of ${totalClips}`],
               ].map(([label, value]) => (
                 <div key={label} className="stat-cell">
@@ -1222,7 +1277,7 @@ function DiagnosticStudio() {
           </div>
 
           {/* Right Column: Diagnostic Outcome + Brain Map + Biomarkers */}
-          <div className="lg:col-span-5 space-y-5">
+          <div className="lg:col-span-5 min-w-0 space-y-5">
 
             {/* Card 1: Diagnostic Outcome */}
             <div className="glass-card p-5">
@@ -1235,7 +1290,7 @@ function DiagnosticStudio() {
                   </span>
                 ) : prediction && (
                   <span className="mini-chip">
-                    {prediction.subject_level?.evaluated_clips || 25} clips evaluated
+                    {prediction.subject_level?.evaluated_clips} clips evaluated
                   </span>
                 )}
               </div>
@@ -1245,7 +1300,7 @@ function DiagnosticStudio() {
 
                   {/* Radial gauge */}
                   <div className="relative w-32 h-32 flex-shrink-0 flex items-center justify-center">
-                    <div className={`absolute inset-3 rounded-full blur-xl opacity-40 ${isAD ? 'bg-rose-500' : 'bg-emerald-500'}`} />
+                    <div className={`absolute inset-3 rounded-full blur-xl opacity-40 ${{ ad: 'bg-rose-500', hc: 'bg-emerald-500', uncertain: 'bg-amber-500' }[verdict]}`} />
                     <svg className="relative w-full h-full transform -rotate-90" viewBox="0 0 120 120">
                       <defs>
                         <linearGradient id="gaugeAD" x1="0" y1="0" x2="1" y2="1">
@@ -1256,6 +1311,10 @@ function DiagnosticStudio() {
                           <stop offset="0%" stopColor="#34d399" />
                           <stop offset="100%" stopColor="#059669" />
                         </linearGradient>
+                        <linearGradient id="gaugeUncertain" x1="0" y1="0" x2="1" y2="1">
+                          <stop offset="0%" stopColor="#fcd34d" />
+                          <stop offset="100%" stopColor="#d97706" />
+                        </linearGradient>
                       </defs>
                       <circle cx="60" cy="60" r={radius} fill="rgba(0,0,0,0.35)" stroke="rgba(255,255,255,0.08)" strokeWidth="9" />
                       <circle
@@ -1263,7 +1322,7 @@ function DiagnosticStudio() {
                         cy="60"
                         r={radius}
                         fill="none"
-                        stroke={isAD ? 'url(#gaugeAD)' : 'url(#gaugeHC)'}
+                        stroke={{ ad: 'url(#gaugeAD)', hc: 'url(#gaugeHC)', uncertain: 'url(#gaugeUncertain)' }[verdict]}
                         strokeWidth="9"
                         strokeDasharray={circumference}
                         strokeDashoffset={strokeDashoffset}
@@ -1272,36 +1331,39 @@ function DiagnosticStudio() {
                       />
                     </svg>
                     <div className="absolute inset-0 flex flex-col items-center justify-center text-center">
-                      <span className="text-[26px] font-semibold tracking-tight tabular-nums text-white leading-none">{adProb}<span className="text-sm text-white/40 font-medium">%</span></span>
-                      <span className="mt-1 text-[8.5px] uppercase tracking-[0.08em] text-white/40">AD probability</span>
+                      <span className="text-[26px] font-semibold tracking-tight tabular-nums text-white leading-none">{adProb}<span className="text-sm text-white/65 font-medium">%</span></span>
+                      <span className="mt-1 text-[10px] text-white/75">AD probability</span>
                     </div>
                   </div>
 
                   {/* Verdict & voting */}
                   <div className="flex-1 w-full space-y-3">
-                    <div className={`verdict ${isAD ? 'verdict-ad' : 'verdict-hc'}`}>
+                    <div className={`verdict verdict-${verdict}`}>
                       <div className="min-w-0">
-                        <div className="text-[13px] font-semibold leading-snug">{prediction.subject_level?.pred_diagnosis}</div>
-                        <div className="text-[11px] opacity-75 mt-0.5">Confidence {prediction.subject_level?.confidence?.toFixed(1)}%</div>
+                        <div className="text-[13px] font-semibold leading-snug">{verdict === 'uncertain' ? 'Uncertain' : prediction.subject_level?.pred_diagnosis}</div>
+                        <div className="text-[11px] opacity-75 mt-0.5">{verdict === 'uncertain' ? 'Too close to 50% to call' : `Confidence ${prediction.subject_level?.confidence?.toFixed(1)}%`}</div>
                       </div>
-                      <span className={`verdict-badge ${isAD ? 'bg-rose-500' : 'bg-emerald-500'}`}>{isAD ? 'AD' : 'HC'}</span>
+                      <span className={`verdict-badge ${{ ad: 'bg-rose-500', hc: 'bg-emerald-500', uncertain: 'bg-amber-600' }[verdict]}`}>{{ ad: 'AD', hc: 'HC', uncertain: '?' }[verdict]}</span>
                     </div>
 
                     <div>
                       <div className="flex justify-between items-baseline text-[11px] mb-1.5">
-                        <span className="text-white/55">Multi-window consensus</span>
+                        <span className="text-white/70">Multi-window consensus</span>
                         <span className="font-medium tabular-nums text-white/80">
-                          {prediction.subject_level?.votes_ad} AD · {prediction.subject_level?.votes_control} HC <span className="text-white/40">({prediction.subject_level?.consensus_ratio?.toFixed(0)}%)</span>
+                          {prediction.subject_level?.votes_ad} AD · {prediction.subject_level?.votes_control} HC <span className="text-white/65">({prediction.subject_level?.consensus_ratio?.toFixed(0)}%)</span>
                         </span>
                       </div>
                       <div className="h-2 rounded-full bg-white/[0.06] overflow-hidden flex gap-0.5">
                         <div className="bg-gradient-to-r from-rose-400 to-rose-500 h-full rounded-full transition-all duration-500" style={{ width: `${(prediction.subject_level?.votes_ad / (prediction.subject_level?.evaluated_clips || 1)) * 100}%` }} />
                         <div className="bg-gradient-to-r from-emerald-400 to-emerald-500 h-full rounded-full transition-all duration-500" style={{ width: `${(prediction.subject_level?.votes_control / (prediction.subject_level?.evaluated_clips || 1)) * 100}%` }} />
                       </div>
-                      <div className="mt-1.5 flex gap-3 text-[10px] text-white/40">
+                      <div className="mt-1.5 flex gap-3 text-[10px] text-white/65">
                         <span className="flex items-center gap-1"><span className="h-1.5 w-1.5 rounded-full bg-rose-500" />Alzheimer's</span>
                         <span className="flex items-center gap-1"><span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />Healthy control</span>
                       </div>
+                      {savedByOtherEngine && (
+                        <p className="mt-2 text-[11px] leading-relaxed text-amber-200">Saved result, made with the engine {savedByOtherEngine}. Upload the recording again to analyse it with the engine running now.</p>
+                      )}
                     </div>
                   </div>
 
@@ -1312,7 +1374,7 @@ function DiagnosticStudio() {
                     <Sparkles className="h-4 w-4" />
                   </div>
                   <div className="text-[13px] font-medium text-white/80">Ready to analyse</div>
-                  <div className="text-[11px] text-white/55">Press <span className="font-semibold text-white/80">Run Diagnostic AI</span> to compute the result.</div>
+                  <div className="text-[11px] text-white/70">Press <span className="font-semibold text-white/80">Run Diagnostic AI</span> to compute the result.</div>
                 </div>
               )}
             </div>
@@ -1321,7 +1383,7 @@ function DiagnosticStudio() {
             <div className="glass-card p-5">
               <div className="flex items-center justify-between mb-3">
                 <div className="card-eyebrow">Scalp activity map · 10–20</div>
-                <div className="flex items-center gap-1.5 text-[10px] text-white/40">
+                <div className="flex items-center gap-1.5 text-[10px] text-white/65">
                   <span>Low</span>
                   <span className="h-1.5 w-14 rounded-full" style={{ background: 'linear-gradient(90deg, #6366f1, #d946ef, #fb7185)' }} />
                   <span>High</span>
@@ -1376,30 +1438,38 @@ function DiagnosticStudio() {
                     {Object.entries(ELECTRODE_COORDS_2D).map(([chName, coord]) => {
                       const isHigh = highlightedChannel === chName;
                       const chIdx = channelNamesRef.current.indexOf(chName);
-                      const power = (chIdx !== -1 && channelPowers[chIdx]) ? channelPowers[chIdx] : 1.0;
+                      const power = chIdx !== -1 ? channelPowers[chIdx] : null;
+                      const enter = () => {
+                        setHighlightedChannel(chName);
+                        highlightedChannelRef.current = chName;
+                        setHoveredElectrodeInfo({
+                          name: chName,
+                          lobe: coord.lobe,
+                          region: coord.region,
+                          power: fixed(power),
+                          tar: fixed(spectralMetrics?.tar_channels?.[chName])
+                        });
+                        drawWaveforms();
+                      };
+                      const leave = () => {
+                        setHighlightedChannel(null);
+                        highlightedChannelRef.current = null;
+                        setHoveredElectrodeInfo(null);
+                        drawWaveforms();
+                      };
 
                       return (
                         <g
                           key={chName}
                           className="cursor-pointer"
-                          onMouseEnter={() => {
-                            setHighlightedChannel(chName);
-                            highlightedChannelRef.current = chName;
-                            setHoveredElectrodeInfo({
-                              name: chName,
-                              lobe: coord.lobe,
-                              region: coord.region,
-                              power: power.toFixed(2),
-                              tar: spectralMetrics?.tar_channels?.[chName] || 'Normal'
-                            });
-                            drawWaveforms();
-                          }}
-                          onMouseLeave={() => {
-                            setHighlightedChannel(null);
-                            highlightedChannelRef.current = null;
-                            setHoveredElectrodeInfo(null);
-                            drawWaveforms();
-                          }}
+                          role="button"
+                          tabIndex={0}
+                          aria-label={`${chName}, ${coord.region}. Show the ${coord.lobe} lobe`}
+                          onMouseEnter={enter}
+                          onMouseLeave={leave}
+                          onFocus={enter}
+                          onBlur={leave}
+                          onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); handleLobeFilterChange(coord.lobe); } }}
                           onClick={() => handleLobeFilterChange(coord.lobe)}
                         >
                           {isHigh && <circle cx={coord.x} cy={coord.y} r={16} fill={coord.color} opacity={0.18} />}
@@ -1419,22 +1489,22 @@ function DiagnosticStudio() {
                       <div className="flex items-center gap-2">
                         <span className="h-2 w-2 rounded-full" style={{ backgroundColor: LOBE_COLORS[hoveredElectrodeInfo.lobe] }} />
                         <span className="font-semibold text-sm text-white">{hoveredElectrodeInfo.name}</span>
-                        <span className="text-white/40">{hoveredElectrodeInfo.lobe} lobe</span>
+                        <span className="text-white/65">{hoveredElectrodeInfo.lobe} lobe</span>
                       </div>
-                      <div className="text-white/55">{hoveredElectrodeInfo.region}</div>
-                      <div className="flex justify-between pt-1 border-t border-white/[0.08]"><span className="text-white/55">Signal variance</span><span className="font-medium tabular-nums text-white/90">{hoveredElectrodeInfo.power} µV²</span></div>
-                      <div className="flex justify-between"><span className="text-white/55">Local TAR</span><span className="font-medium tabular-nums text-indigo-300">{hoveredElectrodeInfo.tar}</span></div>
+                      <div className="text-white/70">{hoveredElectrodeInfo.region}</div>
+                      <div className="flex justify-between pt-1 border-t border-white/[0.08]"><span className="text-white/70">Signal variance</span><span className="font-medium tabular-nums text-white/90">{hoveredElectrodeInfo.power} µV²</span></div>
+                      <div className="flex justify-between"><span className="text-white/70">Local TAR</span><span className="font-medium tabular-nums text-indigo-300">{hoveredElectrodeInfo.tar}</span></div>
                     </div>
                   ) : (
                     <div className="p-3.5 rounded-2xl bg-white/[0.03] border border-dashed border-white/10 space-y-1">
                       <div className="font-medium text-white/80">Hover an electrode</div>
-                      <div className="text-[11px] text-white/55 leading-relaxed">See its lobe, signal power and local theta/alpha slowing. Click to filter that lobe.</div>
+                      <div className="text-[11px] text-white/70 leading-relaxed">See its lobe, signal power and local theta/alpha slowing. Click to filter that lobe.</div>
                     </div>
                   )}
 
                   <div className="grid grid-cols-2 gap-x-3 gap-y-1.5 text-[11px]">
                     {Object.entries(LOBE_COLORS).map(([lobe, col]) => (
-                      <div key={lobe} className="flex items-center gap-1.5 text-white/65">
+                      <div key={lobe} className="flex items-center gap-1.5 text-white/75">
                         <span className="h-2 w-2 rounded-full ring-2 ring-black/40" style={{ backgroundColor: col }} />
                         <span>{lobe} lobe</span>
                       </div>
@@ -1454,51 +1524,49 @@ function DiagnosticStudio() {
                     <div className="metric-tile">
                       <div className="metric-label">Theta / alpha ratio</div>
                       <div className="flex items-baseline justify-between gap-2 mt-1.5">
-                        <div className="metric-value">{spectralMetrics.tar_global?.toFixed(2)}</div>
-                        <span className={`status-pill ${spectralMetrics.tar_global > 1.3 ? 'status-bad' : 'status-good'}`}>{spectralMetrics.tar_global > 1.3 ? 'Slowing' : 'Normal'}</span>
+                        <div className="metric-value">{fixed(tar)}</div>
+                        {typeof tar === 'number' && <span className={`status-pill ${isSlowing ? 'status-bad' : 'status-good'}`}>{isSlowing ? 'Slowing' : 'Normal'}</span>}
                       </div>
-                      <div className="text-[10px] text-white/40 mt-1">{spectralMetrics.tar_global > 1.3 ? 'Pathological slowing' : 'Normal baseline'}</div>
+                      <div className="text-[10px] text-white/65 mt-1">{typeof tar !== 'number' ? 'Not measurable' : isSlowing ? 'Above the slowing threshold' : 'Below the slowing threshold'}</div>
                     </div>
 
                     <div className="metric-tile">
                       <div className="metric-label">Dominant frequency</div>
                       <div className="flex items-baseline gap-1 mt-1.5">
-                        <div className="metric-value">{spectralMetrics.dominant_peak_hz?.toFixed(1)}</div>
-                        <span className="text-[11px] text-white/40">Hz</span>
+                        <div className="metric-value">{fixed(spectralMetrics.dominant_peak_hz, 1)}</div>
+                        <span className="text-[11px] text-white/65">Hz</span>
                       </div>
-                      <div className="text-[10px] text-white/40 mt-1">{spectralMetrics.dominant_rhythm} rhythm</div>
+                      <div className="text-[10px] text-white/65 mt-1">{spectralMetrics.dominant_rhythm ? `${spectralMetrics.dominant_rhythm} rhythm` : 'Not measurable'}</div>
                     </div>
 
                     <div className="metric-tile col-span-2 flex justify-between items-center">
                       <div>
                         <div className="metric-label">Parietal-temporal TAR</div>
-                        <div className="text-[10px] text-white/40 mt-0.5">P3, P4, T7, T8 · early AD indicator</div>
+                        <div className="text-[10px] text-white/65 mt-0.5">P3, P4, T7, T8 · early AD indicator</div>
                       </div>
                       <div className="metric-value text-violet-300">
-                        {spectralMetrics.tar_parietal_temporal?.toFixed(2)}
+                        {fixed(spectralMetrics.tar_parietal_temporal)}
                       </div>
                     </div>
                   </div>
 
-                  {/* Frequency band distribution */}
-                  <div className="metric-tile space-y-2">
+                  {/* Frequency band distribution (measured share of each band) */}
+                  {bandPower && typeof bandPower.alpha === 'number' && <div className="metric-tile space-y-2">
                     <div className="flex justify-between text-[11px]">
-                      <span className="metric-label !normal-case !tracking-normal !text-[11px] !text-white/55">Rhythm band distribution</span>
-                      <span className="text-white/40">δ · θ · α · β</span>
+                      <span className="metric-label !normal-case !tracking-normal !text-[11px] !text-white/70">Rhythm bands in this clip</span>
+                      <span className="text-white/65">δ · θ · α · β</span>
                     </div>
                     <div className="h-2.5 rounded-full bg-white/[0.06] overflow-hidden flex gap-0.5">
-                      <div className="bg-indigo-400 h-full rounded-full" style={{ width: '25%' }} title="Delta (0.5-4 Hz)" />
-                      <div className={`h-full rounded-full ${spectralMetrics.tar_global > 1.3 ? 'bg-rose-400' : 'bg-amber-400'}`} style={{ width: spectralMetrics.tar_global > 1.3 ? '45%' : '20%' }} title="Theta (4-8 Hz)" />
-                      <div className="bg-emerald-400 h-full rounded-full" style={{ width: spectralMetrics.tar_global > 1.3 ? '15%' : '40%' }} title="Alpha (8-12 Hz)" />
-                      <div className="bg-sky-400 h-full rounded-full" style={{ width: '15%' }} title="Beta (12-30 Hz)" />
+                      {[['delta', 'bg-indigo-400', '0.5–4 Hz'], ['theta', isSlowing ? 'bg-rose-400' : 'bg-amber-400', '4–8 Hz'], ['alpha', 'bg-emerald-400', '8–12 Hz'], ['beta', 'bg-sky-400', '12–30 Hz']].map(([band, color, range]) => (
+                        <div key={band} className={`${color} h-full rounded-full transition-all duration-500`} style={{ width: `${bandPower[band] * 100}%` }} title={`${band} (${range}): ${Math.round(bandPower[band] * 100)}%`} />
+                      ))}
                     </div>
-                    <div className="flex justify-between text-[10px] text-white/40">
-                      <span>Delta</span>
-                      <span className={spectralMetrics.tar_global > 1.3 ? 'text-rose-300 font-semibold' : ''}>Theta</span>
-                      <span className={spectralMetrics.tar_global <= 1.3 ? 'text-emerald-300 font-semibold' : ''}>Alpha</span>
-                      <span>Beta</span>
+                    <div className="flex justify-between text-[10px] text-white/70">
+                      {['delta', 'theta', 'alpha', 'beta'].map(band => (
+                        <span key={band} className="capitalize">{band} {Math.round(bandPower[band] * 100)}%</span>
+                      ))}
                     </div>
-                  </div>
+                  </div>}
                 </div>
               ) : (
                 <div className="space-y-2.5">
@@ -1506,7 +1574,7 @@ function DiagnosticStudio() {
                     <div className="h-20 rounded-2xl skeleton" />
                     <div className="h-20 rounded-2xl skeleton" />
                   </div>
-                  <div className="text-center text-[11px] text-white/40">Calculating spectral metrics…</div>
+                  <div className="text-center text-[11px] text-white/65">Calculating spectral metrics…</div>
                 </div>
               )}
             </div>
@@ -1515,7 +1583,7 @@ function DiagnosticStudio() {
 
         </div>
 
-        <p className="text-center text-[11px] text-white/40 pb-2">Research screening aid, not a diagnosis. Results must be reviewed by a qualified clinician.</p>
+        <p className="text-center text-[11px] text-white/65 pb-2">Research screening aid, not a diagnosis. Results must be reviewed by a qualified clinician.</p>
 
       </main>
 
@@ -1523,7 +1591,7 @@ function DiagnosticStudio() {
           CUSTOM DATASET UPLOAD MODAL
           ========================================================================= */}
       {showUploadModal && (
-        <div className="fixed inset-0 z-50 modal-scrim flex items-center justify-center p-4 sm:p-6 overflow-y-auto">
+        <Dialog label="Upload my EEG data" onClose={() => setShowUploadModal(false)}>
           <div className="modal-card max-w-xl w-full p-6 sm:p-7 relative my-auto">
             <div className="flex items-start justify-between gap-4 mb-6">
               <div className="flex items-center gap-3">
@@ -1532,7 +1600,7 @@ function DiagnosticStudio() {
                 </div>
                 <div>
                   <h3 className="text-base font-semibold text-white">Upload my EEG data</h3>
-                  <p className="text-xs text-white/55">A raw recording from an EEG machine, or a machine-readable CSV</p>
+                  <p className="text-xs text-white/70">A raw recording from an EEG machine, or a machine-readable CSV</p>
                 </div>
               </div>
               <button onClick={() => setShowUploadModal(false)} className="close-btn" aria-label="Close">
@@ -1548,7 +1616,7 @@ function DiagnosticStudio() {
                   <UploadCloud className="h-6 w-6" />
                 </div>
                 <div className="text-sm font-semibold text-white">Log in to upload your EEG</div>
-                <p className="text-xs text-white/55 max-w-sm leading-relaxed">
+                <p className="text-xs text-white/70 max-w-sm leading-relaxed">
                   Uploads are saved to your account so only you can open them again. Doctors, patients and users can all upload.
                   The APAVA cohort and the samples stay open to everyone.
                 </p>
@@ -1578,13 +1646,17 @@ function DiagnosticStudio() {
                         <span className={`h-3.5 w-3.5 rounded-full border-2 ${uploadMode === o.id ? 'border-indigo-300 bg-indigo-400 shadow-[0_0_0_2px_rgba(0,0,0,0.6)_inset]' : 'border-white/30'}`} />
                         {o.title}
                       </div>
-                      <div className="mt-1.5 text-[11px] text-white/55 leading-relaxed">{o.text}</div>
+                      <div className="mt-1.5 text-[11px] text-white/70 leading-relaxed">{o.text}</div>
                     </button>
                   ))}
                 </div>
 
                 <div
+                  role="button"
+                  tabIndex={0}
+                  aria-label={uploadMode === 'raw' ? 'Choose a raw EEG file to upload' : 'Choose a CSV file to upload'}
                   onClick={() => !uploadBusy && fileInputRef.current?.click()}
+                  onKeyDown={(e) => { if ((e.key === 'Enter' || e.key === ' ') && !uploadBusy) { e.preventDefault(); fileInputRef.current?.click(); } }}
                   onDragOver={(e) => e.preventDefault()}
                   onDrop={(e) => {
                     e.preventDefault();
@@ -1599,6 +1671,7 @@ function DiagnosticStudio() {
                     type="file"
                     accept={uploadMode === 'raw' ? RAW_ACCEPT : CSV_ACCEPT}
                     className="hidden"
+                    onClick={(e) => e.stopPropagation()}
                     onChange={(e) => {
                       if (e.target.files && e.target.files[0]) {
                         handleFileUpload(e.target.files[0]);
@@ -1613,14 +1686,14 @@ function DiagnosticStudio() {
                   <div className="text-sm font-semibold text-white/90">
                     {uploadBusy ? (uploadMode === 'raw' ? 'Converting and analysing…' : 'Reading and analysing…') : uploadMode === 'raw' ? 'Drop your raw EEG file here' : 'Drop your CSV file here'}
                   </div>
-                  {!uploadBusy && <div className="text-xs text-white/55">or <span className="text-indigo-300 font-medium underline underline-offset-2">browse your computer</span></div>}
-                  <div className="text-[11px] text-white/40">
+                  {!uploadBusy && <div className="text-xs text-white/70">or <span className="text-indigo-300 font-medium underline underline-offset-2">browse your computer</span></div>}
+                  <div className="text-[11px] text-white/65">
                     {uploadMode === 'raw' ? 'Needs the 16 electrodes of the 10–20 montage · long recordings can take a minute' : '16 channels on the 10–20 montage · 200 Hz unless you say otherwise'}
                   </div>
                 </div>
 
                 {uploadMode === 'csv' && !uploadResult && (
-                  <div className="mt-3 flex flex-wrap items-center gap-2 text-[11px] text-white/60">
+                  <div className="mt-3 flex flex-wrap items-center gap-2 text-[11px] text-white/75">
                     <span>Sampling rate</span>
                     <input
                       type="number" min="20" max="20000" value={uploadFs} placeholder="200"
@@ -1632,7 +1705,7 @@ function DiagnosticStudio() {
                 )}
 
                 {uploadStatus && (
-                  <div className="mt-4 px-3.5 py-2.5 rounded-xl bg-rose-500/10 border border-rose-400/30 text-xs text-rose-100">
+                  <div role="alert" className="mt-4 px-3.5 py-2.5 rounded-xl bg-rose-500/10 border border-rose-400/30 text-xs text-rose-100">
                     {uploadStatus}
                   </div>
                 )}
@@ -1644,19 +1717,19 @@ function DiagnosticStudio() {
                         {uploadResult.upload_mode === 'raw' ? 'Converted and analysed' : 'Loaded and analysed'}
                       </div>
                       {uploadResult.prediction && (
-                        <span className={`mini-chip ${uploadResult.prediction.pred_label === 1 ? '!text-rose-200 !border-rose-400/40' : '!text-emerald-200 !border-emerald-400/40'}`}>
-                          {(uploadResult.prediction.prob_ad * 100).toFixed(1)}% AD
+                        <span className={`mini-chip ${{ ad: '!text-rose-200 !border-rose-400/40', hc: '!text-emerald-200 !border-emerald-400/40', uncertain: '!text-amber-200 !border-amber-400/40' }[verdictOf(uploadResult.prediction.prob_ad)]}`}>
+                          {verdictOf(uploadResult.prediction.prob_ad) === 'uncertain' ? 'Uncertain · ' : ''}{(uploadResult.prediction.prob_ad * 100).toFixed(1)}% AD
                         </span>
                       )}
                     </div>
-                    <div className="text-[11px] text-white/70 flex flex-wrap gap-x-3 gap-y-1">
+                    <div className="text-[11px] text-white/80 flex flex-wrap gap-x-3 gap-y-1">
                       <span className="font-mono text-white/85">{uploadResult.filename}</span>
                       {uploadResult.recording?.source_format && <span>{uploadResult.recording.source_format}</span>}
                       <span>{fmtDuration(uploadResult.recording?.duration_s)}</span>
                       <span>{uploadResult.total_clips} clips · 16 channels · 200 Hz</span>
                     </div>
                     {uploadResult.steps?.length > 0 && (
-                      <ol className="text-[11px] text-white/60 list-decimal pl-4 space-y-0.5">
+                      <ol className="text-[11px] text-white/75 list-decimal pl-4 space-y-0.5">
                         {uploadResult.steps.map((step, i) => <li key={i}>{step}</li>)}
                       </ol>
                     )}
@@ -1669,7 +1742,7 @@ function DiagnosticStudio() {
                 )}
 
                 {account.role === 'doctor' && (
-                  <p className="mt-4 text-[11px] text-white/45 leading-relaxed">
+                  <p className="mt-4 text-[11px] text-white/65 leading-relaxed">
                     This saves the file to your own uploads only. To add a recording to a patient's record, use Run AI analysis on the patient's page in your dashboard.
                   </p>
                 )}
@@ -1679,7 +1752,7 @@ function DiagnosticStudio() {
             <div className="mt-5 p-4 rounded-2xl bg-white/[0.04] border border-white/10 flex items-center justify-between gap-4">
               <div>
                 <div className="text-xs font-semibold text-white/90">Blank 16-channel template</div>
-                <div className="text-[11px] text-white/55">CSV with C3, C4, F3, F4, O1, O2… column headers</div>
+                <div className="text-[11px] text-white/70">CSV with C3, C4, F3, F4, O1, O2… column headers</div>
               </div>
               <a href="/api/download-sample/sample_16ch_blank_template.csv" download className="btn-soft">
                 <Download className="h-3.5 w-3.5" />
@@ -1691,14 +1764,14 @@ function DiagnosticStudio() {
               <button onClick={() => setShowUploadModal(false)} className="btn-soft">Close</button>
             </div>
           </div>
-        </div>
+        </Dialog>
       )}
 
       {/* =========================================================================
           CLINICAL DIAGNOSTIC REPORT MODAL
           ========================================================================= */}
-      {showReportModal && (
-        <div className="fixed inset-0 z-50 modal-scrim flex items-center justify-center p-4 sm:p-6 overflow-y-auto">
+      {showReportModal && report && (
+        <Dialog label="Clinical diagnostic summary" className="report-modal" onClose={() => setShowReportModal(false)}>
           <div className="modal-card max-w-2xl w-full p-6 sm:p-7 relative my-auto">
             <div className="flex items-start justify-between gap-4 mb-6">
               <div className="flex items-center gap-3">
@@ -1707,69 +1780,67 @@ function DiagnosticStudio() {
                 </div>
                 <div>
                   <h3 className="text-base font-semibold text-white">Clinical diagnostic summary</h3>
-                  <p className="text-xs text-white/55">LEADv2 spatio-temporal EEG report</p>
+                  <p className="text-xs text-white/70">LEADv2 spatio-temporal EEG report</p>
                 </div>
               </div>
-              <button onClick={() => setShowReportModal(false)} className="close-btn" aria-label="Close">
+              <button onClick={() => setShowReportModal(false)} className="close-btn no-print" aria-label="Close">
                 <X className="h-4 w-4" />
               </button>
             </div>
 
             {/* Printable Report Sheet */}
-            <div className="space-y-4 text-xs bg-black/40 p-5 rounded-2xl border border-white/10">
+            <div className="report-sheet space-y-4 text-xs bg-black/40 p-5 rounded-2xl border border-white/10">
               <div className="flex flex-wrap justify-between gap-2 border-b border-white/[0.08] pb-3">
                 <div>
-                  <span className="text-white/40 uppercase tracking-wider text-[10px]">Patient ID </span>
-                  <span className="text-white font-semibold">{dataSourceMode === 'apava' ? `Subject #${selectedSubjectId}` : dataSourceMode === 'mine' ? sourceLabel : selectedSampleFile}</span>
+                  <span className="text-white/65 uppercase tracking-wider text-[10px]">Recording </span>
+                  <span className="text-white font-semibold">{report.subject}</span>
                 </div>
                 <div>
-                  <span className="text-white/40 uppercase tracking-wider text-[10px]">Timestamp </span>
-                  <span className="text-white/80 tabular-nums">{new Date().toISOString().replace('T', ' ').substring(0, 19)}</span>
+                  <span className="text-white/65 uppercase tracking-wider text-[10px]">Created </span>
+                  <span className="text-white/80 tabular-nums">{report.created}</span>
                 </div>
               </div>
 
               <div className="grid grid-cols-2 gap-4 py-1 border-b border-white/[0.08] pb-4">
                 <div>
-                  <div className="text-white/40 uppercase tracking-wider text-[10px]">Predicted diagnosis</div>
-                  <div className={`text-base font-semibold mt-1 ${isAD ? 'text-rose-300' : 'text-emerald-300'}`}>
-                    {prediction?.subject_level?.pred_diagnosis || 'Pending Inference'}
+                  <div className="text-white/65 uppercase tracking-wider text-[10px]">Predicted diagnosis</div>
+                  <div className={`text-base font-semibold mt-1 ${{ ad: 'text-rose-300', hc: 'text-emerald-300', uncertain: 'text-amber-300' }[verdictOf(report.level.prob_ad)]}`}>
+                    {verdictOf(report.level.prob_ad) === 'uncertain' ? 'Uncertain' : report.level.pred_diagnosis}
                   </div>
-                  <div className="text-white/55 text-[11px]">Confidence: {prediction?.subject_level?.confidence?.toFixed(1) || 0}%</div>
+                  <div className="text-white/70 text-[11px]">{verdictOf(report.level.prob_ad) === 'uncertain' ? 'Too close to 50% to call' : `Confidence: ${fixed(report.level.confidence, 1)}%`}</div>
                 </div>
                 <div>
-                  <div className="text-white/40 uppercase tracking-wider text-[10px]">Alzheimer's probability</div>
-                  <div className="text-base font-semibold text-white mt-1">{adProb}%</div>
-                  <div className="text-white/55 text-[11px]">Consensus: {prediction?.subject_level?.votes_ad || 0} AD / {prediction?.subject_level?.votes_control || 0} HC</div>
+                  <div className="text-white/65 uppercase tracking-wider text-[10px]">Alzheimer's probability</div>
+                  <div className="text-base font-semibold text-white mt-1">{Math.round(report.level.prob_ad * 100)}%</div>
+                  <div className="text-white/70 text-[11px]">Consensus: {report.level.votes_ad} AD / {report.level.votes_control} HC</div>
                 </div>
               </div>
 
               <div className="space-y-2 border-b border-white/[0.08] pb-4">
-                <div className="text-white/40 uppercase tracking-wider text-[10px]">Quantitative EEG biomarkers (Welch FFT)</div>
+                <div className="text-white/65 uppercase tracking-wider text-[10px]">Quantitative EEG biomarkers (Welch FFT, {report.scope})</div>
                 <div className="grid grid-cols-3 gap-2">
                   <div className="p-2.5 rounded-xl bg-white/[0.05]">
-                    <div className="text-white/55 text-[10px]">Global TAR</div>
-                    <div className="font-semibold text-white">{spectralMetrics?.tar_global?.toFixed(2) || 'N/A'}</div>
+                    <div className="text-white/70 text-[10px]">Global TAR</div>
+                    <div className="font-semibold text-white">{fixed(report.metrics?.tar_global, 2, 'N/A')}</div>
                   </div>
                   <div className="p-2.5 rounded-xl bg-white/[0.05]">
-                    <div className="text-white/55 text-[10px]">Peak frequency</div>
-                    <div className="font-semibold text-indigo-300">{spectralMetrics?.dominant_peak_hz?.toFixed(1) || 'N/A'} Hz</div>
+                    <div className="text-white/70 text-[10px]">Peak frequency</div>
+                    <div className="font-semibold text-indigo-300">{fixed(report.metrics?.dominant_peak_hz, 1, 'N/A')} Hz</div>
                   </div>
                   <div className="p-2.5 rounded-xl bg-white/[0.05]">
-                    <div className="text-white/55 text-[10px]">Parietal-temporal</div>
-                    <div className="font-semibold text-violet-300">{spectralMetrics?.tar_parietal_temporal?.toFixed(2) || 'N/A'}</div>
+                    <div className="text-white/70 text-[10px]">Parietal-temporal</div>
+                    <div className="font-semibold text-violet-300">{fixed(report.metrics?.tar_parietal_temporal, 2, 'N/A')}</div>
                   </div>
                 </div>
               </div>
 
-              <div className="text-[11px] text-white/65 leading-relaxed">
+              <div className="text-[11px] text-white/75 leading-relaxed">
                 <strong className="text-white/90">Clinical interpretation: </strong>
-                {isAD
-                  ? 'Significant background rhythm slowing identified in parietal-temporal channels (P3, P4, T7, T8) accompanied by elevated Theta/Alpha Ratio (>1.3). Multi-window consensus demonstrates high statistical concordance with Alzheimer’s Disease encephalopathy.'
-                  : 'Preserved posterior Alpha rhythm (8–12 Hz) observed across occipital channels (O1, O2) with normal Theta/Alpha Ratio (<1.0). No evidence of pathological electrophysiological wave slowing.'}
+                {interpretation(report.level, report.metrics)}
               </div>
             </div>
 
-            <div className="mt-6 flex justify-between items-center">
+            <div className="mt-6 flex justify-between items-center no-print">
               <button onClick={() => window.print()} className="btn-ink">
                 <Printer className="h-4 w-4" />
                 <span>Print / Save PDF</span>
@@ -1777,7 +1848,7 @@ function DiagnosticStudio() {
               <button onClick={() => setShowReportModal(false)} className="btn-soft">Close</button>
             </div>
           </div>
-        </div>
+        </Dialog>
       )}
 
     </div>

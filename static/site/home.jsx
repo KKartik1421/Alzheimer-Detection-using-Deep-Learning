@@ -107,11 +107,11 @@ function PatchGrid({ channels, data }) {
     <div className="grid gap-[3px]" style={{ gridTemplateColumns: '38px repeat(4, minmax(0, 1fr))' }}>
       <div />
       {[1, 2, 3, 4].map(p => (
-        <div key={p} className="text-[10px] font-mono text-white/60 text-center pb-1">Patch {p}</div>
+        <div key={p} className="text-[10px] font-mono text-white/75 text-center pb-1">Patch {p}</div>
       ))}
       {channels.map((ch, c) => (
         <React.Fragment key={ch}>
-          <div className="text-[10px] font-mono text-white/55 flex items-center">{ch}</div>
+          <div className="text-[10px] font-mono text-white/70 flex items-center">{ch}</div>
           {[0, 1, 2, 3].map(p => {
             const seg = data[c].slice(p * 50, p * 50 + 50);
             const pts = seg.map((v, t) => `${(t / 49 * 100).toFixed(1)},${(12 - Math.max(-2.6, Math.min(2.6, v)) * 4.2).toFixed(1)}`).join(' ');
@@ -168,7 +168,7 @@ function TokenHeatmap({ tokens, channels }) {
   return (
     <div>
       <div className="flex gap-2">
-        <div className="flex flex-col justify-between text-[9px] font-mono text-white/50 py-[2px]" style={{ height: 320 }}>
+        <div className="flex flex-col justify-between text-[9px] font-mono text-white/70 py-[2px]" style={{ height: 320 }}>
           {channels.map(ch => <div key={ch} className="leading-none">{ch}</div>)}
         </div>
         <div className="flex-1 relative">
@@ -183,7 +183,7 @@ function TokenHeatmap({ tokens, channels }) {
           />
         </div>
       </div>
-      <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-white/60">
+      <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-white/75">
         <span>
           {hover
             ? `Token ${hover.r + 1} (${channels[Math.floor(hover.r / 4)]}, patch ${hover.r % 4 + 1}) · feature ${hover.c + 1} = ${hover.v.toFixed(3)}`
@@ -203,15 +203,15 @@ function TokenHeatmap({ tokens, channels }) {
 function DataPeek({ title, header, rows }) {
   return (
     <div className="mt-4">
-      <div className="text-xs font-medium text-white/50 mb-1.5">{title}</div>
+      <div className="text-xs font-medium text-white/70 mb-1.5">{title}</div>
       <div className="overflow-x-auto rounded-lg border border-white/10 bg-black/60">
         <table className="w-full text-[11px] font-mono">
           <thead>
-            <tr>{header.map(h => <th key={h} className="px-2.5 py-1.5 text-left text-white/50 font-medium border-b border-white/10 whitespace-nowrap">{h}</th>)}</tr>
+            <tr>{header.map(h => <th key={h} className="px-2.5 py-1.5 text-left text-white/70 font-medium border-b border-white/10 whitespace-nowrap">{h}</th>)}</tr>
           </thead>
           <tbody>
             {rows.map((r, i) => (
-              <tr key={i}>{r.map((v, j) => <td key={j} className={`px-2.5 py-1 whitespace-nowrap ${j === 0 ? 'text-white/50' : 'text-cyan-200'}`}>{v}</td>)}</tr>
+              <tr key={i}>{r.map((v, j) => <td key={j} className={`px-2.5 py-1 whitespace-nowrap ${j === 0 ? 'text-white/70' : 'text-cyan-200'}`}>{v}</td>)}</tr>
             ))}
           </tbody>
         </table>
@@ -229,10 +229,12 @@ function TransformDemo() {
   useEffect(() => {
     setDemo(null);
     setError('');
+    let cancelled = false; // switching quickly must not show the other person's signal
     fetch(`/api/eeg-transform-demo?source=${source}`)
       .then(r => r.json())
-      .then(d => (d.error ? setError(d.error) : setDemo(d)))
-      .catch(() => setError('Could not reach the server. Is app.py running?'));
+      .then(d => { if (!cancelled) { if (d.error) setError(d.error); else setDemo(d); } })
+      .catch(() => { if (!cancelled) setError('Could not reach the server. Is app.py running?'); });
+    return () => { cancelled = true; };
   }, [source]);
 
   const s = DEMO_STAGES[stage];
@@ -254,7 +256,7 @@ function TransformDemo() {
             header={['time', ...peekChannels.map(c => chs[c])]}
             rows={[0, 1, 2, 3, 4].map(t => [`${(t * 5)} ms`, ...peekChannels.map(c => fmt(demo.raw[c][t]))])}
           />
-          <div className="mt-3 text-xs font-mono text-white/50">Shape: 200 time steps × 16 channels</div>
+          <div className="mt-3 text-xs font-mono text-white/70">Shape: 200 time steps × 16 channels</div>
         </>
       );
     } else if (s.id === 'norm') {
@@ -282,13 +284,13 @@ function TransformDemo() {
         <>
           <p>Each channel's 200 values are cut into <b>4 patches of 50 samples</b> (a quarter of a second each). Each patch becomes one <b>token</b>, much like a word in a sentence for a language model.</p>
           <p>16 channels × 4 patches = <b>64 tokens</b>. Each token is a short piece of one electrode's signal, small enough to capture a few wave cycles.</p>
-          <div className="mt-3 text-xs font-mono text-white/50">Shape: 16 channels × 4 patches × 50 values</div>
+          <div className="mt-3 text-xs font-mono text-white/70">Shape: 16 channels × 4 patches × 50 values</div>
         </>
       );
     } else if (s.id === 'tokens') {
       visual = demo.tokens
         ? <TokenHeatmap tokens={demo.tokens} channels={chs} />
-        : <div className="text-white/60 text-sm">No model checkpoint is loaded, so token embeddings can't be shown.</div>;
+        : <div className="text-white/75 text-sm">No model checkpoint is loaded, so token embeddings can't be shown.</div>;
       explanation = (
         <>
           <p>The model turns each 50-value patch into a <b>{demo.d_model || 128}-number vector</b> using weights it learned in training, then adds three more pieces of information:</p>
@@ -310,7 +312,7 @@ function TransformDemo() {
     } else if (s.id === 'predict') {
       const pAd = demo.prob_ad, pHc = demo.prob_control;
       visual = pAd === undefined ? (
-        <div className="text-white/60 text-sm">No model checkpoint is loaded.</div>
+        <div className="text-white/75 text-sm">No model checkpoint is loaded.</div>
       ) : (
         <div className="py-6 space-y-6">
           {[
@@ -329,7 +331,7 @@ function TransformDemo() {
           ))}
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-center text-[11px] font-mono">
             {['64 tokens', '4 transformer layers', '16 channel summaries', '2 probabilities'].map((t, i) => (
-              <div key={t} className="rounded-lg border border-white/10 bg-black/50 px-2 py-3 text-white/70">
+              <div key={t} className="rounded-lg border border-white/10 bg-black/50 px-2 py-3 text-white/80">
                 <div className="text-cyan-400 mb-1">{i + 1}</div>{t}
               </div>
             ))}
@@ -342,12 +344,12 @@ function TransformDemo() {
         <>
           {misclassified && (
             <p className="p-3 rounded-lg border border-amber-400/40 bg-amber-500/10 text-amber-100 text-xs">
-              The model gets this clip wrong: the recording is from a {demo.source === 'ad' ? "patient with Alzheimer's" : 'healthy person'}. The current model was trained on only 15 people and leans toward predicting Alzheimer's, which is a known limitation.
+              The model gets this clip wrong: the recording is from a {demo.source === 'ad' ? "patient with Alzheimer's" : 'healthy person'}. {demo.custom_engine ? 'Single clips are often judged wrong.' : 'The model learned from only 15 people and gets about 3 in 10 single clips wrong, in both directions.'} That is why the Studio averages many clips.
             </p>
           )}
           <p>The tokens pass through <b>4 transformer layers</b>. In each layer, every token compares itself with the other time patches of its own electrode (<b>temporal attention</b>) and with the same moment on all other electrodes (<b>spatial attention</b>).</p>
           <p>The model then keeps one summary vector per electrode, joins all 16 together and turns them into two scores. Softmax converts the scores into probabilities that add up to 100%.</p>
-          <p className="text-white/55 text-xs">This is the result for one 1-second clip. The Diagnostic Studio averages up to 25 clips per patient for a steadier answer. The model is a research prototype and its output is not a diagnosis.</p>
+          <p className="text-white/70 text-xs">This is the result for one 1-second clip. The Diagnostic Studio averages many clips per person (up to 25, or up to 120 for uploaded recordings) for a steadier answer. The model is a research prototype and its output is not a diagnosis.</p>
         </>
       );
     }
@@ -363,7 +365,7 @@ function TransformDemo() {
               key={st.id}
               onClick={() => setStage(i)}
               className={`rounded-full px-3.5 py-1.5 text-xs font-medium border transition ${
-                i === stage ? 'bg-cyan-500/20 border-cyan-400/60 text-cyan-200' : 'border-white/10 text-white/60 hover:text-white hover:border-white/30'
+                i === stage ? 'bg-cyan-500/20 border-cyan-400/60 text-cyan-200' : 'border-white/10 text-white/75 hover:text-white hover:border-white/30'
               }`}
             >
               <span className="font-mono mr-1.5 opacity-70">{st.step}</span>{st.short}
@@ -371,7 +373,7 @@ function TransformDemo() {
           ))}
         </div>
         <div className="flex items-center gap-2 text-xs">
-          <span className="text-white/50">Recording:</span>
+          <span className="text-white/70">Recording:</span>
           {[['ad', "Alzheimer's patient"], ['hc', 'Healthy control']].map(([key, label]) => (
             <button
               key={key}
@@ -379,7 +381,7 @@ function TransformDemo() {
               className={`rounded-full px-3 py-1.5 border transition ${
                 source === key
                   ? (key === 'ad' ? 'bg-rose-500/20 border-rose-400/60 text-rose-200' : 'bg-emerald-500/20 border-emerald-400/60 text-emerald-200')
-                  : 'border-white/10 text-white/60 hover:text-white'
+                  : 'border-white/10 text-white/75 hover:text-white'
               }`}
             >{label}</button>
           ))}
@@ -390,15 +392,15 @@ function TransformDemo() {
       <div className="grid grid-cols-1 lg:grid-cols-5">
         <div className="lg:col-span-3 p-5 sm:p-6 border-b lg:border-b-0 lg:border-r border-white/10 bg-black/50 min-h-[380px]">
           {error && <div className="text-rose-300 text-sm">{error}</div>}
-          {!error && !demo && <div className="text-white/50 text-sm animate-pulse">Loading recording…</div>}
+          {!error && !demo && <div className="text-white/70 text-sm animate-pulse">Loading recording…</div>}
           {visual}
         </div>
-        <div className="lg:col-span-2 p-5 sm:p-6 text-sm text-white/75 leading-relaxed space-y-3">
+        <div className="lg:col-span-2 p-5 sm:p-6 text-sm text-white/80 leading-relaxed space-y-3">
           <div className="text-xs font-mono text-cyan-400">STEP {s.step}</div>
           <h4 className="text-xl font-semibold text-white">{s.title}</h4>
           {explanation}
           <div className="flex gap-2 pt-3">
-            <button disabled={stage === 0} onClick={() => setStage(stage - 1)} className="rounded-full px-4 py-2 text-xs border border-white/15 text-white/70 hover:text-white disabled:opacity-30">Back</button>
+            <button disabled={stage === 0} onClick={() => setStage(stage - 1)} className="rounded-full px-4 py-2 text-xs border border-white/15 text-white/80 hover:text-white disabled:opacity-30">Back</button>
             <button disabled={stage === DEMO_STAGES.length - 1} onClick={() => setStage(stage + 1)} className="rounded-full px-4 py-2 text-xs border border-cyan-400/50 bg-cyan-500/15 text-cyan-100 hover:bg-cyan-500/25 disabled:opacity-30 flex items-center gap-1.5">
               Next step <ArrowRight className="h-3.5 w-3.5" />
             </button>
@@ -422,7 +424,7 @@ function HomePage() {
           <h1 className="text-4xl sm:text-5xl md:text-6xl lg:text-7xl font-normal leading-[1.05] text-white tracking-[-0.05em]">
             Early Detection of<br />Alzheimer's Disease
           </h1>
-          <p className="mt-5 text-sm sm:text-base md:text-lg font-light text-white/70 max-w-2xl">
+          <p className="mt-5 text-sm sm:text-base md:text-lg font-light text-white/80 max-w-2xl">
             A deep learning model that reads the brain's electrical rhythms from a standard scalp EEG and looks for the slowing patterns linked to Alzheimer's disease.
           </p>
           <div className="mt-8 flex flex-wrap gap-3">
@@ -449,7 +451,7 @@ function HomePage() {
           ].map(([big, small]) => (
             <div key={big}>
               <div className="text-xl sm:text-2xl md:text-3xl font-normal text-white">{big}</div>
-              <div className="text-xs sm:text-sm font-light text-white/60">{small}</div>
+              <div className="text-xs sm:text-sm font-light text-white/75">{small}</div>
             </div>
           ))}
         </div>
@@ -465,19 +467,19 @@ function HomePage() {
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
           <GlassCard>
             <h3 className="text-lg font-semibold text-white mb-2">Where the signal comes from</h3>
-            <p className="text-sm text-white/70 leading-relaxed">
+            <p className="text-sm text-white/80 leading-relaxed">
               Billions of neurons communicate with tiny electrical currents. When large groups of neurons in the cortex fire together, their combined activity is strong enough to be picked up through the skull as voltage changes of a few to about a hundred <b>microvolts</b>.
             </p>
           </GlassCard>
           <GlassCard>
             <h3 className="text-lg font-semibold text-white mb-2">How it is recorded</h3>
-            <p className="text-sm text-white/70 leading-relaxed">
+            <p className="text-sm text-white/80 leading-relaxed">
               Electrodes are placed using the international <b>10-20 system</b>, so each one sits over the same brain region on every person. Each electrode becomes one <b>channel</b>, measured hundreds of times per second. This project uses 16 channels covering the frontal, central, temporal, parietal and occipital lobes.
             </p>
           </GlassCard>
           <GlassCard>
             <h3 className="text-lg font-semibold text-white mb-2">What the signal looks like</h3>
-            <p className="text-sm text-white/70 leading-relaxed">
+            <p className="text-sm text-white/80 leading-relaxed">
               An EEG is a set of wavy lines, one per channel. The waves are a mix of <b>rhythms</b> at different speeds, measured in hertz (cycles per second). How much of each rhythm is present tells doctors a lot about the state of the brain.
             </p>
           </GlassCard>
@@ -489,10 +491,10 @@ function HomePage() {
             <GlassCard key={b.name} className="!p-5">
               <div className="flex items-baseline justify-between">
                 <span className="font-semibold" style={{ color: b.color }}>{b.name}</span>
-                <span className="text-[11px] font-mono text-white/50">{b.range}</span>
+                <span className="text-[11px] font-mono text-white/70">{b.range}</span>
               </div>
               <div className="my-3"><BandWave hz={b.hz} color={b.color} /></div>
-              <p className="text-xs text-white/65 leading-relaxed">{b.meaning}</p>
+              <p className="text-xs text-white/75 leading-relaxed">{b.meaning}</p>
             </GlassCard>
           ))}
         </div>
@@ -508,7 +510,7 @@ function HomePage() {
           {MEDICAL_USES.map((u, i) => (
             <GlassCard key={u.title} className={`!p-5 ${i === 6 ? 'border-cyan-400/40 shadow-[0_0_25px_rgba(0,240,255,0.12)]' : ''}`}>
               <h3 className={`text-sm font-semibold mb-2 ${i === 6 ? 'text-cyan-300' : 'text-white'}`}>{u.title}</h3>
-              <p className="text-xs text-white/65 leading-relaxed">{u.text}</p>
+              <p className="text-xs text-white/75 leading-relaxed">{u.text}</p>
             </GlassCard>
           ))}
         </div>
@@ -525,7 +527,7 @@ function HomePage() {
             <GlassCard key={m.title} className="!p-5">
               <div className="text-xs font-mono text-rose-300 mb-2">MARKER {i + 1}</div>
               <h3 className="text-base font-semibold text-white mb-2">{m.title}</h3>
-              <p className="text-xs text-white/65 leading-relaxed">{m.text}</p>
+              <p className="text-xs text-white/75 leading-relaxed">{m.text}</p>
             </GlassCard>
           ))}
         </div>
@@ -533,7 +535,7 @@ function HomePage() {
         <div className="mt-6 grid grid-cols-1 lg:grid-cols-2 gap-5">
           <GlassCard>
             <h3 className="text-lg font-semibold text-white mb-2">Theta/Alpha Ratio (TAR)</h3>
-            <p className="text-sm text-white/70 leading-relaxed">
+            <p className="text-sm text-white/80 leading-relaxed">
               One simple number that captures the slowing. Healthy resting adults have more alpha than theta. In Alzheimer's, power shifts from alpha into theta. The Diagnostic Studio computes this ratio for every channel next to the model's prediction.
             </p>
             <div className="mt-4 p-3.5 rounded-xl bg-black/60 border border-white/10 text-xs font-mono text-cyan-300 leading-relaxed">
@@ -544,13 +546,13 @@ function HomePage() {
           </GlassCard>
           <GlassCard>
             <h3 className="text-lg font-semibold text-white mb-2">Why use EEG for screening?</h3>
-            <ul className="text-sm text-white/70 space-y-2 leading-relaxed">
+            <ul className="text-sm text-white/80 space-y-2 leading-relaxed">
               <li>✓ <b>Low cost and widely available</b>, unlike PET scans or spinal-fluid tests</li>
               <li>✓ <b>Non-invasive</b>: no needles, no radiation, no injected tracers</li>
               <li>✓ <b>Fast and portable</b>: a few minutes of recording, even at the bedside</li>
               <li>✓ <b>Repeatable</b>, so changes can be tracked over time</li>
             </ul>
-            <p className="mt-3 text-xs text-white/50">
+            <p className="mt-3 text-xs text-white/70">
               EEG supports but does not replace clinical diagnosis. Doctors combine it with cognitive tests, imaging and lab work.
             </p>
           </GlassCard>

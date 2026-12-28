@@ -41,7 +41,7 @@ const WORKFLOW_PHASES = [
   {
     group: 'Data',
     title: 'Preprocess the signals',
-    summary: 'The preprocessing notebook (data_preprocessing/APAVA) turns each subject\'s epochs into fixed-size training samples. APAVA is already cleaned by its authors. For raw datasets the LEAD pipeline also applies line-noise notch filtering, a 0.5–45 Hz band-pass filter, average re-referencing and ICA-based artifact removal.',
+    summary: 'The preprocessing notebook (data_preprocessing/APAVA) turns each subject\'s epochs into fixed-size training samples. The recordings are then filtered (0.5–45 Hz band-pass and 50 Hz notch), exactly as the app filters an uploaded recording, so the model trains on the same kind of signal it sees in use.',
     points: [
       'Multi-rate resampling: every epoch is resampled from 256 Hz to 200, 100 and 50 Hz',
       'Segmentation: windows of 200 time steps with 50% overlap (step of 100)',
@@ -98,10 +98,10 @@ const WORKFLOW_PHASES = [
     title: 'Train the model',
     summary: 'Training runs through run.py (train_apava.bat on Windows). After every epoch the model is scored on the validation patients, and only the best version is kept.',
     points: [
-      'Loss: cross-entropy · Optimizer: AdamW, learning rate 1e-4',
+      'Loss: cross-entropy, balanced so both groups count equally · Optimizer: AdamW, learning rate 1e-4',
       'Learning-rate schedule: cosine annealing',
-      'Batch size 64 · up to 20 epochs · gradient clipping at 4.0',
-      'Early stopping: stop after 5 epochs without improvement in validation F1',
+      'Batch size 64 · up to 60 epochs · gradient clipping at 4.0',
+      'Early stopping: stop after 15 epochs without improvement in validation F1',
       'Fixed random seed (41) for reproducibility · trained on CPU',
     ],
     detail: 'Best weights: checkpoints/LEADv2/supervised/LEADv2/S-APAVA-Run/nh4_el4_dm128_df256_seed41/checkpoint.pth',
@@ -111,7 +111,7 @@ const WORKFLOW_PHASES = [
     title: 'Evaluate on unseen patients',
     summary: 'The saved model is evaluated on the validation and test patients with standard classification metrics, calculated per 1-second sample. Results are written to results/…/S-APAVA-Run/results.txt.',
     results: true,
-    detail: 'With only 15 training subjects the model is a working prototype, not a clinical tool. It tends to over-predict Alzheimer\'s. Larger datasets and LEAD\'s pre-trained weights are the most promising ways to improve it.',
+    detail: 'With only 15 training subjects the model is a working prototype, not a clinical tool. It gets about 3 in 10 single clips wrong, in both directions; averaged per person, 4 of the 8 people it was not trained on are clearly right and the other 4 are too close to 50% to call, which the app shows as Uncertain. Larger datasets and LEAD\'s pre-trained weights are the most promising ways to improve it.',
   },
   {
     group: 'Application',
@@ -119,9 +119,9 @@ const WORKFLOW_PHASES = [
     summary: 'A Flask server (app.py) loads the trained checkpoint once at start-up and serves predictions through a small JSON API.',
     points: [
       'Clip prediction: normalize → LEADv2 → softmax → probability of AD vs HC',
-      'Patient prediction: averages probabilities over up to 25 clips and also reports the majority vote',
+      'Patient prediction: averages probabilities over up to 25 clips (up to 120 for recordings uploaded to an account) and also reports the majority vote',
       'Spectral biomarkers from Welch power spectra: theta/alpha ratio, slowing index, dominant frequency',
-      'Accepts uploaded recordings as CSV, JSON or NumPy files with 16 channels',
+      'Accepts clinical recordings (EDF, BDF, GDF, EEGLAB, Neuroscan, FIF, BrainVision) and CSV files, and converts them to 16 channels at 200 Hz',
     ],
     detail: 'Endpoints: /api/status · /api/patients · /api/eeg-sample · /api/predict · /api/upload-custom · /api/sample-datasets',
   },
@@ -134,13 +134,14 @@ const WORKFLOW_PHASES = [
       'Prediction panel with confidence gauge and multi-clip consensus',
       'Interactive 10-20 scalp map with per-electrode theta/alpha ratio',
       'Upload your own recording · printable report',
+      'Accounts for doctors, patients, users and developers, with reports, prescriptions and messages (portal.py, SQLite)',
       'This website: background on EEG, the workflow, the architecture and feedback',
     ],
   },
   {
     group: 'Application',
     title: 'Package and document',
-    summary: 'The project is packaged so it can be installed and run on another Windows computer in a few clicks.',
+    summary: 'The project is packaged so it can be installed and run on another computer in a few steps (Windows, macOS or Linux).',
     points: [
       'install.bat / install.ps1: creates a Python virtual environment and installs dependencies',
       'run_demo.bat / run_demo.ps1: starts the server and opens the browser',
@@ -152,12 +153,12 @@ const WORKFLOW_PHASES = [
 ];
 
 const RESULT_ROWS = [
-  ['Accuracy', '67.5%', '62.0%'],
-  ['Precision', '69.2%', '59.9%'],
-  ['Recall (sensitivity)', '62.7%', '58.2%'],
-  ['F1 score', '61.8%', '57.9%'],
-  ['AUROC', '76.5%', '70.6%'],
-  ['AUPRC', '75.3%', '66.9%'],
+  ['Accuracy', '68.3%', '69.5%'],
+  ['Precision', '67.3%', '69.2%'],
+  ['Recall (sensitivity)', '67.2%', '69.9%'],
+  ['F1 score', '67.3%', '69.2%'],
+  ['AUROC', '74.1%', '74.1%'],
+  ['AUPRC', '71.6%', '69.9%'],
 ];
 
 const GROUP_COLORS = {
@@ -184,7 +185,7 @@ function ResultsTable() {
     <div className="mt-4 overflow-x-auto rounded-xl border border-white/10 bg-black/60">
       <table className="w-full text-sm">
         <thead>
-          <tr className="text-white/50 text-xs uppercase tracking-wider">
+          <tr className="text-white/70 text-xs uppercase tracking-wider">
             <th className="text-left px-4 py-2.5 font-medium">Metric</th>
             <th className="text-right px-4 py-2.5 font-medium">Validation (4 patients)</th>
             <th className="text-right px-4 py-2.5 font-medium">Test (4 patients)</th>
@@ -193,7 +194,7 @@ function ResultsTable() {
         <tbody>
           {RESULT_ROWS.map(([m, v, t]) => (
             <tr key={m} className="border-t border-white/5">
-              <td className="px-4 py-2 text-white/75">{m}</td>
+              <td className="px-4 py-2 text-white/80">{m}</td>
               <td className="px-4 py-2 text-right font-mono text-white/80">{v}</td>
               <td className="px-4 py-2 text-right font-mono text-cyan-300">{t}</td>
             </tr>
@@ -212,7 +213,7 @@ function WorkflowPage() {
         badge="How the project was built"
         badgeIcon={<Activity className="h-3.5 w-3.5" />}
         title="Project workflow"
-        subtitle="Every stage of the project, from defining the problem and preparing the EEG data to training, evaluating and deploying the model as a web application."
+        subtitle="Every stage of the project, from defining the problem and preparing the EEG data to training, evaluating and deploying the model as a web application. It describes the built-in AI engine, trained on APAVA."
       />
 
       {/* Phase overview */}
@@ -223,7 +224,7 @@ function WorkflowPage() {
             return (
               <a key={g} href={`#phase-${phases[0].n}`} className="liquid-glass rounded-2xl p-4 border border-white/10 bg-black/40 hover:border-white/30 transition block">
                 <span className={`inline-block text-[11px] font-semibold px-2 py-0.5 rounded-full border ${GROUP_COLORS[g]}`}>{g}</span>
-                <div className="mt-2 text-xs text-white/60">Steps {phases[0].n}–{phases[phases.length - 1].n}</div>
+                <div className="mt-2 text-xs text-white/75">Steps {phases[0].n}–{phases[phases.length - 1].n}</div>
                 <div className="mt-1 text-sm text-white/85">{phases.map(p => p.title).join(' · ')}</div>
               </a>
             );
@@ -244,11 +245,11 @@ function WorkflowPage() {
                   <span className={`text-[11px] font-semibold px-2 py-0.5 rounded-full border ${GROUP_COLORS[p.group]}`}>{p.group}</span>
                   <h3 className="text-lg sm:text-xl font-semibold text-white">{p.title}</h3>
                 </div>
-                <p className="text-sm text-white/70 leading-relaxed max-w-4xl">{p.summary}</p>
+                <p className="text-sm text-white/80 leading-relaxed max-w-4xl">{p.summary}</p>
                 {p.points && (
                   <ul className="mt-4 grid grid-cols-1 md:grid-cols-2 gap-x-8 gap-y-2">
                     {p.points.map(pt => (
-                      <li key={pt} className="text-sm text-white/75 flex gap-2.5">
+                      <li key={pt} className="text-sm text-white/80 flex gap-2.5">
                         <span className="text-cyan-400 mt-[3px] text-xs">▸</span><span>{pt}</span>
                       </li>
                     ))}
@@ -256,7 +257,7 @@ function WorkflowPage() {
                 )}
                 {p.results && <ResultsTable />}
                 {p.detail && (
-                  <div className="mt-4 pt-3 border-t border-white/10 text-xs font-mono text-white/50 leading-relaxed">{p.detail}</div>
+                  <div className="mt-4 pt-3 border-t border-white/10 text-xs font-mono text-white/70 leading-relaxed">{p.detail}</div>
                 )}
               </GlassCard>
             </li>
@@ -270,7 +271,7 @@ function WorkflowPage() {
           {TECH_STACK.map(([name, use]) => (
             <GlassCard key={name} className="!p-4">
               <div className="text-sm font-semibold text-white">{name}</div>
-              <div className="text-xs text-white/55 mt-1">{use}</div>
+              <div className="text-xs text-white/70 mt-1">{use}</div>
             </GlassCard>
           ))}
         </div>

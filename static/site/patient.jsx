@@ -19,8 +19,8 @@ function PatientReport({ report, doctor, patient }) {
     <GlassCard className="!bg-black/85">
       <div className="flex flex-wrap items-start justify-between gap-3 mb-5">
         <div>
-          <div className="text-xs text-white/45">EEG report · recorded {formatDate(r.created_at, false)}</div>
-          <div className="text-sm text-white/70 mt-1">Reviewed by <b className="text-white">{doctor.name}</b> on {formatDate(r.released_at, false)}</div>
+          <div className="text-xs text-white/65">EEG report · uploaded {formatDate(r.created_at, false)}</div>
+          <div className="text-sm text-white/80 mt-1">Reviewed by <b className="text-white">{doctor.name}</b> on {formatDate(r.released_at, false)}</div>
         </div>
         <Badge color="emerald">Released by your doctor</Badge>
       </div>
@@ -38,16 +38,16 @@ function PatientReport({ report, doctor, patient }) {
               <div className="rounded-xl border border-white/10 bg-black/50 px-4 py-3 text-sm text-white/85 whitespace-pre-wrap">{r.prescription}</div>
             </div>
           )}
-          {r.follow_up && <div className="text-sm text-white/80"><span className="text-white/50">Next visit:</span> <b>{formatDate(r.follow_up, false)}</b></div>}
+          {r.follow_up && <div className="text-sm text-white/80"><span className="text-white/70">Next visit:</span> <b>{formatDate(r.follow_up, false)}</b></div>}
         </div>
         <div className="space-y-3">
-          <div className="text-xs uppercase tracking-wider text-white/45">Supporting AI screening result</div>
+          <div className="text-xs uppercase tracking-wider text-white/65">Supporting AI screening result</div>
           <RiskBar probAd={r.prob_ad} />
           <div className="grid grid-cols-2 gap-2">
             <Stat label="Recording analysed" value={`${r.evaluated_clips} × 1-second clips`} />
             <Stat label="Theta/alpha ratio" value={r.avg_tar ?? '–'} />
           </div>
-          <p className="text-[11px] text-white/45 leading-relaxed">
+          <p className="text-[11px] text-white/65 leading-relaxed">
             {DISCLAIMER} Your doctor's diagnosis above takes into account your examination, history and other tests. Please ask your doctor if anything is unclear.
           </p>
         </div>
@@ -58,20 +58,20 @@ function PatientReport({ report, doctor, patient }) {
         <div className="text-xs uppercase tracking-wider text-cyan-300/80">Your prescription</div>
         {handwritten.length > 0 && (
           <div>
-            <div className="text-sm text-white/70 mb-2">Prescription written by your doctor</div>
+            <div className="text-sm text-white/80 mb-2">Prescription written by your doctor</div>
             <AttachmentGallery attachments={handwritten} />
           </div>
         )}
         {hasGenerated ? (
           <div>
-            {handwritten.length > 0 && <div className="text-sm text-white/70 mb-2">Typed copy</div>}
+            {handwritten.length > 0 && <div className="text-sm text-white/80 mb-2">Typed copy</div>}
             <PrescriptionSheet doctor={doctor} patient={patient} report={r} sheetRef={sheetRef} />
             <div className="mt-3 flex justify-end">
               <Button variant="ghost" onClick={() => printElement(sheetRef.current, `Prescription ${patient.name}`)}>Print / save as PDF</Button>
             </div>
           </div>
         ) : handwritten.length === 0 && (
-          <div className="text-sm text-white/45">Your doctor has not added a prescription to this report.</div>
+          <div className="text-sm text-white/65">Your doctor has not added a prescription to this report.</div>
         )}
       </div>
 
@@ -80,20 +80,20 @@ function PatientReport({ report, doctor, patient }) {
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <div className="text-xs uppercase tracking-wider text-cyan-300/80">Your EEG recording</div>
-            <div className="text-xs text-white/50 mt-1">
+            <div className="text-xs text-white/70 mt-1">
               {formatDuration(rec.duration_s)} of brain activity from 16 electrodes{rec.source_format ? ` · ${rec.source_format}` : ''}.
             </div>
           </div>
           <div className="flex flex-wrap gap-2">
             <Button className="!py-1.5 text-xs" onClick={() => { window.location.href = studioUrl('evaluation', r.id); }}><Sparkles className="h-4 w-4" />Open in Launch Studio</Button>
             <Button variant="ghost" className="!py-1.5 text-xs" onClick={() => setShowSignal(!showSignal)}><Activity className="h-4 w-4" />{showSignal ? 'Hide signals' : 'View my EEG signals'}</Button>
-            <a href={`/api/studio/csv?source=evaluation&id=${r.id}`} className="rounded-full px-4 py-1.5 text-xs font-medium border transition border-white/15 text-white/75 hover:text-white hover:border-white/30 flex items-center">Download as CSV</a>
+            <a href={`/api/studio/csv?source=evaluation&id=${r.id}`} className="rounded-full px-4 py-1.5 text-xs font-medium border transition border-white/15 text-white/80 hover:text-white hover:border-white/30 flex items-center">Download as CSV</a>
           </div>
         </div>
         {showSignal && (
           <>
             <EEGViewer url={`/api/patient/reports/${r.id}/signal`} />
-            <p className="text-[11px] text-white/45 leading-relaxed">
+            <p className="text-[11px] text-white/65 leading-relaxed">
               Each line is one electrode on your scalp (Fp = front, F = frontal, T = temporal, C = central, P = parietal, O = back of the head; odd numbers left, even numbers right).
               Signals are shown after the standard clean-up (filtered 0.5–45 Hz). Only your doctor can interpret them; ask them about anything you see.
             </p>
@@ -101,7 +101,7 @@ function PatientReport({ report, doctor, patient }) {
         )}
         {documents.length > 0 && (
           <div className="pt-2">
-            <div className="text-sm text-white/70 mb-2">Documents from your doctor</div>
+            <div className="text-sm text-white/80 mb-2">Documents from your doctor</div>
             <AttachmentGallery attachments={documents} />
           </div>
         )}
@@ -120,20 +120,21 @@ function PatientDashboard() {
     try { setUploads((await api('/api/studio/session')).sources.filter(s => s.source === 'recording')); } catch (ex) { /* list stays empty */ }
   };
   const load = async () => {
-    try { setData(await api('/api/patient/overview')); } catch (ex) { setErr(ex.message); }
+    try { setData(await api('/api/patient/overview')); setErr(''); } catch (ex) { setErr(ex.message); }
     loadUploads();
   };
   useEffect(() => { load(); }, []);
 
-  if (err) return <DashboardFrame><Alert>{err}</Alert></DashboardFrame>;
-  if (!data) return <DashboardFrame><div className="text-white/50 animate-pulse">Loading your reports…</div></DashboardFrame>;
+  if (err && !data) return <DashboardFrame><RetryNotice error={err} onRetry={load} /></DashboardFrame>;
+  if (!data) return <DashboardFrame><div className="text-white/70 animate-pulse">Loading your reports…</div></DashboardFrame>;
   const { patient, doctor, reports, messages, pending_reports, doctor_removed } = data;
 
   return (
     <DashboardFrame>
+      <RetryNotice error={err} onRetry={load} />
       <Badge color="emerald">Patient</Badge>
       <h1 className="mt-3 text-3xl sm:text-4xl font-normal tracking-[-0.03em] text-white">Hello, {patient.name}</h1>
-      <div className="mt-2 text-sm text-white/55">Patient ID <span className="font-mono text-white/80">{patient.patient_code}</span></div>
+      <div className="mt-2 text-sm text-white/70">Patient ID <span className="font-mono text-white/80">{patient.patient_code}</span></div>
 
       {/* Doctor identity */}
       <GlassCard className="mt-8 !bg-black/85">
@@ -142,9 +143,9 @@ function PatientDashboard() {
             <Activity className="h-6 w-6 text-cyan-200" />
           </div>
           <div className="flex-1 min-w-[200px]">
-            <div className="text-xs text-white/45">Your evaluating doctor</div>
+            <div className="text-xs text-white/65">Your evaluating doctor</div>
             <div className="text-xl font-semibold text-white">{doctor.name}</div>
-            <div className="text-sm text-white/60 flex flex-wrap gap-x-4 mt-0.5">
+            <div className="text-sm text-white/75 flex flex-wrap gap-x-4 mt-0.5">
               <span>Registration no. <span className="font-mono text-white/85">{doctor.registration_no}</span></span>
               {doctor.specialization && <span>{doctor.specialization}</span>}
               {doctor.hospital && <span>{doctor.hospital}</span>}
@@ -185,19 +186,20 @@ function PatientDashboard() {
               </Alert>
             )}
             {reports.length === 0 && pending_reports === 0 && (
-              <GlassCard className="!bg-black/85 text-sm text-white/55">No reports yet. Your doctor will release your report here after your EEG has been reviewed.</GlassCard>
+              <GlassCard className="!bg-black/85 text-sm text-white/70">No reports yet. Your doctor will release your report here after your EEG has been reviewed.</GlassCard>
             )}
+            <ResultsChart evaluations={reports} />
             {reports.map(r => <PatientReport key={r.id} report={r} doctor={doctor} patient={patient} />)}
           </>
         )}
         {tab === 'uploads' && (
           <>
-            <p className="text-xs text-white/45">EEG files you uploaded yourself in the Launch Studio. Only you can see them; they are not added to your medical record. Share anything important with your doctor.</p>
+            <p className="text-xs text-white/65">EEG files you uploaded yourself in the Launch Studio. Only you can see them; they are not added to your medical record. Share anything important with your doctor.</p>
             <MyRecordings recordings={uploads} onChanged={loadUploads}
               emptyText="No uploads yet. If you have an EEG file (a raw recording such as EDF, or a CSV), upload it in the Launch Studio to see its analysis." />
           </>
         )}
-        {tab === 'messages' && (
+        <div className={tab === 'messages' ? '' : 'hidden'}>
           <GlassCard className="!bg-black/85">
             <MessageThread
               messages={messages}
@@ -206,9 +208,9 @@ function PatientDashboard() {
               placeholder={`Write to ${doctor.name}… (Ctrl+Enter to send)`}
               onSend={doctor_removed ? null : async (body) => { await api('/api/patient/messages', { method: 'POST', body: { body } }); await load(); }}
             />
-            <p className="mt-4 text-xs text-white/40">For emergencies, call your local emergency number. Do not wait for a reply here.</p>
+            <p className="mt-4 text-xs text-white/65">For emergencies, call your local emergency number. Do not wait for a reply here.</p>
           </GlassCard>
-        )}
+        </div>
       </div>
     </DashboardFrame>
   );

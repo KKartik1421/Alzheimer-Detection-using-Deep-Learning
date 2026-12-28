@@ -16,7 +16,7 @@ function DashboardPage() {
       .catch(() => setRole(null));
   }, []);
 
-  if (role === undefined) return <DashboardFrame><div className="text-white/50 animate-pulse">Loading…</div></DashboardFrame>;
+  if (role === undefined) return <DashboardFrame><div className="text-white/70 animate-pulse">Loading…</div></DashboardFrame>;
   if (role === 'doctor') return <DoctorDashboard />;
   if (role === 'patient') return <PatientDashboard />;
   if (role === 'developer') return <DeveloperDashboard />;

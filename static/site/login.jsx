@@ -14,15 +14,65 @@ const LOGIN_ROLES = [
 // Only same-site paths, never another site
 const nextPath = () => {
   const next = new URLSearchParams(window.location.search).get('next') || '';
-  return next.startsWith('/') && !next.startsWith('//') && !next.startsWith('/\\') ? next : '/dashboard';
+  try {
+    const url = new URL(next, window.location.origin);
+    if (next.startsWith('/') && url.origin === window.location.origin) return url.pathname + url.search + url.hash;
+  } catch (e) { /* not an address */ }
+  return '/dashboard';
 };
 const goNext = () => { window.location.href = nextPath(); };
+
+// Forgotten password: email + recovery code set a new one, then a new code is shown
+function ForgotPassword({ role, email, onBack }) {
+  const [f, setF] = useState({ email, recovery_code: '', new_password: '', again: '' });
+  const [code, setCode] = useState('');
+  const [err, setErr] = useState('');
+  const [busy, setBusy] = useState(false);
+  const set = (k) => (e) => setF({ ...f, [k]: e.target.value });
+
+  const submit = async (e) => {
+    e.preventDefault();
+    if (f.new_password !== f.again) { setErr('The two new passwords are not the same.'); return; }
+    setBusy(true); setErr('');
+    try {
+      const d = await api('/api/auth/reset-password', { method: 'POST', body: { role, email: f.email, recovery_code: f.recovery_code, new_password: f.new_password } });
+      setCode(d.recovery_code);
+    } catch (ex) { setErr(ex.message); setBusy(false); }
+  };
+
+  if (code) {
+    return (
+      <div className="space-y-4">
+        <Alert kind="success">Your password is changed and you are logged in. Your old recovery code is used up; this is your new one.</Alert>
+        <RecoveryCode code={code} onDone={goNext} doneLabel="I have saved it, continue" />
+      </div>
+    );
+  }
+  return (
+    <form onSubmit={submit} className="space-y-4">
+      <div className="text-base font-semibold text-white">Set a new password</div>
+      <Field label="Email"><TextInput type="email" value={f.email} onChange={set('email')} autoComplete="username" required /></Field>
+      <Field label="Recovery code" hint="(shown when you signed up)"><TextInput value={f.recovery_code} onChange={set('recovery_code')} placeholder="XXXX-XXXX-XXXX" autoComplete="off" required /></Field>
+      <Field label="New password" hint="(at least 8 characters)"><TextInput type="password" minLength={8} value={f.new_password} onChange={set('new_password')} autoComplete="new-password" required /></Field>
+      <Field label="New password again"><TextInput type="password" value={f.again} onChange={set('again')} autoComplete="new-password" required /></Field>
+      <Alert>{err}</Alert>
+      <Button type="submit" disabled={busy} className="w-full">{busy ? 'Please wait…' : 'Set new password'}</Button>
+      <p className="text-xs text-white/70 text-center leading-relaxed">No recovery code? The person who runs this app can set a new password with reset_password.py.</p>
+      <div className="text-center text-sm"><button type="button" onClick={onBack} className="text-cyan-300 hover:text-cyan-200">Back to log in</button></div>
+    </form>
+  );
+}
+
+const ForgotLink = ({ onClick }) => (
+  <div className="!mt-2 text-right"><button type="button" onClick={onClick} className="text-xs text-cyan-300 hover:text-cyan-200">Forgot password?</button></div>
+);
 
 function DoctorAuth() {
   const [mode, setMode] = useState('login');
   const [f, setF] = useState({ name: '', email: '', password: '', registration_no: '', specialization: '', hospital: '' });
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
+  const [code, setCode] = useState('');
   const set = (k) => (e) => setF({ ...f, [k]: e.target.value });
 
   const submit = async (e) => {
@@ -30,11 +80,13 @@ function DoctorAuth() {
     setBusy(true); setErr('');
     try {
       if (mode === 'login') await api('/api/auth/login', { method: 'POST', body: { role: 'doctor', email: f.email, password: f.password } });
-      else await api('/api/auth/doctor/register', { method: 'POST', body: f });
+      else { setCode((await api('/api/auth/doctor/register', { method: 'POST', body: f })).recovery_code); return; }
       goNext();
     } catch (ex) { setErr(ex.message); setBusy(false); }
   };
 
+  if (code) return <RecoveryCode code={code} onDone={goNext} doneLabel="I have saved it, continue" />;
+  if (mode === 'forgot') return <ForgotPassword role="doctor" email={f.email} onBack={() => setMode('login')} />;
   return (
     <form onSubmit={submit} className="space-y-4">
       {mode === 'register' && (
@@ -51,9 +103,10 @@ function DoctorAuth() {
       <Field label="Password" hint={mode === 'register' ? '(at least 8 characters)' : ''}>
         <TextInput type="password" value={f.password} onChange={set('password')} autoComplete={mode === 'register' ? 'new-password' : 'current-password'} required />
       </Field>
+      {mode === 'login' && <ForgotLink onClick={() => { setMode('forgot'); setErr(''); }} />}
       <Alert>{err}</Alert>
       <Button type="submit" disabled={busy} className="w-full">{busy ? 'Please wait…' : mode === 'login' ? 'Log in' : 'Create doctor account'}</Button>
-      <div className="text-center text-sm text-white/55">
+      <div className="text-center text-sm text-white/70">
         {mode === 'login' ? 'New here? ' : 'Already have an account? '}
         <button type="button" onClick={() => { setMode(mode === 'login' ? 'register' : 'login'); setErr(''); }} className="text-cyan-300 hover:text-cyan-200">
           {mode === 'login' ? 'Create a doctor account' : 'Log in'}
@@ -88,7 +141,7 @@ function PatientAuth() {
       </div>
       <Alert>{err}</Alert>
       <Button type="submit" variant="success" disabled={busy} className="w-full">{busy ? 'Checking…' : 'View my report'}</Button>
-      <p className="text-xs text-white/45 text-center">Lost your access code? Ask your doctor to generate a new one.</p>
+      <p className="text-xs text-white/65 text-center">Lost your access code? Ask your doctor to generate a new one.</p>
     </form>
   );
 }
@@ -99,6 +152,7 @@ function UserAuth() {
   const [f, setF] = useState({ name: '', email: '', password: '', institution: '' });
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
+  const [code, setCode] = useState('');
   const set = (k) => (e) => setF({ ...f, [k]: e.target.value });
 
   const submit = async (e) => {
@@ -106,11 +160,13 @@ function UserAuth() {
     setBusy(true); setErr('');
     try {
       if (mode === 'login') await api('/api/auth/login', { method: 'POST', body: { role: 'researcher', email: f.email, password: f.password } });
-      else await api('/api/auth/user/register', { method: 'POST', body: f });
+      else { setCode((await api('/api/auth/user/register', { method: 'POST', body: f })).recovery_code); return; }
       goNext();
     } catch (ex) { setErr(ex.message); setBusy(false); }
   };
 
+  if (code) return <RecoveryCode code={code} onDone={goNext} doneLabel="I have saved it, continue" />;
+  if (mode === 'forgot') return <ForgotPassword role="researcher" email={f.email} onBack={() => setMode('login')} />;
   return (
     <form onSubmit={submit} className="space-y-4">
       {mode === 'register' && (
@@ -123,9 +179,10 @@ function UserAuth() {
       <Field label="Password" hint={mode === 'register' ? '(at least 8 characters)' : ''}>
         <TextInput type="password" value={f.password} onChange={set('password')} autoComplete={mode === 'register' ? 'new-password' : 'current-password'} required />
       </Field>
+      {mode === 'login' && <ForgotLink onClick={() => { setMode('forgot'); setErr(''); }} />}
       <Alert>{err}</Alert>
       <Button type="submit" disabled={busy} className="w-full">{busy ? 'Please wait…' : mode === 'login' ? 'Log in' : 'Create user account'}</Button>
-      <div className="text-center text-sm text-white/55">
+      <div className="text-center text-sm text-white/70">
         {mode === 'login' ? 'New here? ' : 'Already have an account? '}
         <button type="button" onClick={() => { setMode(mode === 'login' ? 'register' : 'login'); setErr(''); }} className="text-cyan-300 hover:text-cyan-200">
           {mode === 'login' ? 'Create a free user account' : 'Log in'}
@@ -151,7 +208,7 @@ function PatientOrUserAuth({ who, onChoose }) {
             <button key={o.id} type="button" onClick={() => onChoose(o.id)}
               className={`text-left rounded-2xl border px-4 py-4 transition border-white/12 bg-black/50 hover:bg-white/[0.04] ${o.color === 'emerald' ? 'hover:border-emerald-400/50' : 'hover:border-cyan-400/50'}`}>
               <div className={`text-sm font-semibold ${o.color === 'emerald' ? 'text-emerald-200' : 'text-cyan-200'}`}>{o.title}</div>
-              <div className="mt-1.5 text-xs text-white/55 leading-relaxed">{o.text}</div>
+              <div className="mt-1.5 text-xs text-white/70 leading-relaxed">{o.text}</div>
             </button>
           ))}
         </div>
@@ -175,6 +232,7 @@ function DeveloperAuth() {
   const [f, setF] = useState({ name: '', email: '', password: '', developer_key: '' });
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
+  const [code, setCode] = useState('');
   const set = (k) => (e) => setF({ ...f, [k]: e.target.value });
 
   const submit = async (e) => {
@@ -182,11 +240,13 @@ function DeveloperAuth() {
     setBusy(true); setErr('');
     try {
       if (mode === 'login') await api('/api/auth/login', { method: 'POST', body: { role: 'developer', email: f.email, password: f.password } });
-      else await api('/api/auth/developer/register', { method: 'POST', body: f });
+      else { setCode((await api('/api/auth/developer/register', { method: 'POST', body: f })).recovery_code); return; }
       goNext();
     } catch (ex) { setErr(ex.message); setBusy(false); }
   };
 
+  if (code) return <RecoveryCode code={code} onDone={goNext} doneLabel="I have saved it, continue" />;
+  if (mode === 'forgot') return <ForgotPassword role="developer" email={f.email} onBack={() => setMode('login')} />;
   return (
     <form onSubmit={submit} className="space-y-4">
       {mode === 'register' && (
@@ -201,9 +261,10 @@ function DeveloperAuth() {
       <Field label="Password" hint={mode === 'register' ? '(at least 8 characters)' : ''}>
         <TextInput type="password" value={f.password} onChange={set('password')} autoComplete={mode === 'register' ? 'new-password' : 'current-password'} required />
       </Field>
+      {mode === 'login' && <ForgotLink onClick={() => { setMode('forgot'); setErr(''); }} />}
       <Alert>{err}</Alert>
       <Button type="submit" disabled={busy} className="w-full">{busy ? 'Please wait…' : mode === 'login' ? 'Log in' : 'Create developer account'}</Button>
-      <div className="text-center text-sm text-white/55">
+      <div className="text-center text-sm text-white/70">
         {mode === 'login' ? 'First time? ' : 'Already have an account? '}
         <button type="button" onClick={() => { setMode(mode === 'login' ? 'register' : 'login'); setErr(''); }} className="text-cyan-300 hover:text-cyan-200">
           {mode === 'login' ? 'Sign up with the developer key' : 'Log in'}
@@ -244,7 +305,7 @@ function LoginPage() {
     <DashboardFrame>
       <div className="max-w-xl mx-auto">
         <h1 className="text-4xl sm:text-5xl font-normal tracking-[-0.04em] text-white">Log in</h1>
-        <p className="mt-3 text-sm text-white/60">Choose how you use the platform.</p>
+        <p className="mt-3 text-sm text-white/75">Choose how you use the platform.</p>
 
         {me && me.role && (
           <div className="mt-6">
@@ -260,20 +321,20 @@ function LoginPage() {
               key={r.id}
               onClick={() => choose(r.id)}
               className={`rounded-2xl border px-3 py-3 text-sm font-medium flex items-center justify-center gap-2 transition ${
-                role === r.id ? 'border-cyan-400/60 bg-cyan-500/15 text-white' : 'border-white/10 bg-black/40 text-white/55 hover:text-white'
+                role === r.id ? 'border-cyan-400/60 bg-cyan-500/15 text-white' : 'border-white/10 bg-black/40 text-white/70 hover:text-white'
               }`}
             >{r.icon}{r.label}</button>
           ))}
         </div>
 
         <GlassCard className="mt-4 !bg-black/70 backdrop-blur-md !p-6 sm:!p-8">
-          <p className="text-sm text-white/60 mb-6">{info.blurb}</p>
+          <p className="text-sm text-white/75 mb-6">{info.blurb}</p>
           {role === 'doctor' && <DoctorAuth key="doctor" />}
           {role === 'patient' && <PatientOrUserAuth who={who} onChoose={chooseWho} />}
           {role === 'developer' && <DeveloperAuth key="developer" />}
         </GlassCard>
 
-        <p className="mt-6 text-xs text-white/40 leading-relaxed">
+        <p className="mt-6 text-xs text-white/65 leading-relaxed">
           Local demonstration system. Data is stored on this computer only. Passwords and access codes are stored as secure hashes. This is not a certified medical records system.
         </p>
       </div>

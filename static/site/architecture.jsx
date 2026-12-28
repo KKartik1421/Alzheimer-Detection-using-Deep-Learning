@@ -13,9 +13,9 @@ const MODEL_FLOW = [
 
 const SYSTEM_LAYERS = [
   { title: 'Data layer', text: 'Preprocessed APAVA dataset stored as memory-mapped arrays (X.dat, y.dat, meta.json), plus sample CSV recordings.', color: 'text-amber-300' },
-  { title: 'Model layer', text: 'LEADv2 in PyTorch. Trained with run.py; the best checkpoint is loaded for inference.', color: 'text-purple-300' },
-  { title: 'Service layer', text: 'Flask server (app.py): prediction, patient-level averaging, spectral biomarkers and file upload, served as a JSON API.', color: 'text-cyan-300' },
-  { title: 'Presentation layer', text: 'React pages: this website and the Diagnostic Studio, styled with Tailwind CSS.', color: 'text-emerald-300' },
+  { title: 'Model layer', text: 'LEADv2 in PyTorch. Trained with run.py; the best checkpoint is loaded for inference. Model and data can be exchanged together (see AI Engine).', color: 'text-purple-300' },
+  { title: 'Service layer', text: 'Flask server (app.py): prediction, patient-level averaging, spectral biomarkers and file upload, served as a JSON API. portal.py adds accounts, reports and messages, stored in SQLite.', color: 'text-cyan-300' },
+  { title: 'Presentation layer', text: 'React pages: this website, the dashboards and the Diagnostic Studio, styled with Tailwind CSS.', color: 'text-emerald-300' },
 ];
 
 const KEY_NUMBERS = [
@@ -40,7 +40,7 @@ function EncoderLayerDiagram() {
   const box = (label, sub, color, extra = '') => (
     <div className={`rounded-xl border px-3 py-2.5 text-center bg-black/60 ${extra}`} style={{ borderColor: color }}>
       <div className="text-sm font-semibold text-white">{label}</div>
-      {sub && <div className="text-[11px] text-white/55 mt-0.5">{sub}</div>}
+      {sub && <div className="text-[11px] text-white/70 mt-0.5">{sub}</div>}
     </div>
   );
   const down = <div className="flex justify-center text-white/30 text-lg leading-none py-1">↓</div>;
@@ -81,14 +81,14 @@ function ArchitecturePage() {
               <div className="flex-1 liquid-glass rounded-2xl p-4 border border-white/10 bg-black/40" style={{ boxShadow: `inset 0 -2px 0 ${b.color}` }}>
                 <div className="text-[11px] font-mono" style={{ color: b.color }}>{b.shape}</div>
                 <div className="text-sm font-semibold text-white mt-1">{b.title}</div>
-                <div className="text-xs text-white/60 mt-1.5 leading-relaxed">{b.text}</div>
+                <div className="text-xs text-white/75 mt-1.5 leading-relaxed">{b.text}</div>
               </div>
               {i < MODEL_FLOW.length - 1 && <FlowArrow />}
             </React.Fragment>
           ))}
         </div>
-        <p className="mt-5 text-xs text-white/50">
-          For a patient, this runs on up to 25 clips and the probabilities are averaged into one patient-level result.
+        <p className="mt-5 text-xs text-white/70">
+          For a patient, this runs on many clips (up to 25, or up to 120 for uploaded recordings) and the probabilities are averaged into one patient-level result.
         </p>
       </Section>
 
@@ -97,7 +97,7 @@ function ArchitecturePage() {
         <div className="grid grid-cols-1 lg:grid-cols-5 gap-5">
           <GlassCard className="lg:col-span-3">
             <h3 className="text-lg font-semibold text-white mb-1">Inside one transformer layer</h3>
-            <p className="text-sm text-white/60 mb-5">
+            <p className="text-sm text-white/75 mb-5">
               Alzheimer's shows up both as slower waves over time and as weaker coordination between brain regions, so each layer looks along both directions at once.
             </p>
             <EncoderLayerDiagram />
@@ -108,7 +108,7 @@ function ArchitecturePage() {
               <div className="grid grid-cols-2 gap-3">
                 {KEY_NUMBERS.map(([k, v]) => (
                   <div key={k} className="rounded-xl bg-black/60 border border-white/10 px-3 py-2.5">
-                    <div className="text-[11px] text-white/50">{k}</div>
+                    <div className="text-[11px] text-white/70">{k}</div>
                     <div className="text-base font-mono text-cyan-300">{v}</div>
                   </div>
                 ))}
@@ -116,7 +116,7 @@ function ArchitecturePage() {
             </GlassCard>
             <GlassCard>
               <h3 className="text-lg font-semibold text-white mb-2">Why 3D electrode positions?</h3>
-              <p className="text-sm text-white/65 leading-relaxed">
+              <p className="text-sm text-white/75 leading-relaxed">
                 Each electrode's real (x, y, z) position on the head is encoded into its tokens. The model knows which electrodes are neighbours on the curved skull rather than in a flat grid, and the same model can read recordings with different electrode layouts.
               </p>
             </GlassCard>
@@ -129,9 +129,9 @@ function ArchitecturePage() {
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
           {SYSTEM_LAYERS.map((l, i) => (
             <GlassCard key={l.title} className="!p-5">
-              <div className="text-[11px] font-mono text-white/40">{String(i + 1).padStart(2, '0')}</div>
+              <div className="text-[11px] font-mono text-white/65">{String(i + 1).padStart(2, '0')}</div>
               <h3 className={`text-base font-semibold mt-1 mb-2 ${l.color}`}>{l.title}</h3>
-              <p className="text-xs text-white/65 leading-relaxed">{l.text}</p>
+              <p className="text-xs text-white/75 leading-relaxed">{l.text}</p>
             </GlassCard>
           ))}
         </div>

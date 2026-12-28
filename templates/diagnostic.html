@@ -6,12 +6,10 @@
   <title>Clinical Diagnostic Studio | LEAD-AI Scalp EEG Platform</title>
 
   <!-- Google Fonts: Inter -->
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/vendor/fonts/fonts.css">
 
-  <!-- Tailwind CSS via CDN -->
-  <script src="https://cdn.tailwindcss.com"></script>
+  <!-- Libraries are local copies (static/vendor), so the app works without internet -->
+  <script src="/static/vendor/tailwindcss-3.4.17.js"></script>
   <script>
     tailwind.config = {
       theme: {
@@ -26,9 +24,10 @@
   </script>
 
   <!-- React 18, ReactDOM, and Babel Standalone -->
-  <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
-  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
-  <script src="https://unpkg.com/@babel/standalone@7/babel.min.js"></script>
+  <script src="/static/vendor/react-18.3.1.min.js"></script>
+  <script src="/static/vendor/react-dom-18.3.1.min.js"></script>
+  <script src="/static/vendor/babel-standalone-7.29.21.min.js"></script>
+  <script src="/static/verdict.js?v=20261228_5"></script>
 
   <!-- Main Stylesheet -->
   <link rel="stylesheet" href="/static/style.css?v=20260921_5">
@@ -65,7 +64,7 @@
       background: linear-gradient(180deg, rgba(255,255,255,0.09) 0%, rgba(255,255,255,0.02) 60%, rgba(255,255,255,0) 100%); }
     .glass-card > *, .modal-card > * { position: relative; z-index: 1; }
 
-    .card-eyebrow { font-size: 10.5px; font-weight: 600; letter-spacing: .12em; text-transform: uppercase; color: rgba(255, 255, 255, 0.45); }
+    .card-eyebrow { font-size: 10.5px; font-weight: 600; letter-spacing: .12em; text-transform: uppercase; color: rgba(255, 255, 255, 0.68); }
 
     /* Glossy controls */
     .btn-soft, .seg-btn-active, .stepper, .field-pill, .live-toggle, .quick-chip {
@@ -94,17 +93,17 @@
     .seg { display: inline-flex; align-items: center; gap: 2px; padding: 3px; border-radius: 9999px;
       background: rgba(0, 0, 0, 0.35); border: 1px solid rgba(255, 255, 255, 0.07); box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.5); }
     .seg-btn { display: inline-flex; align-items: center; gap: .4rem; height: 30px; padding: 0 .85rem; border-radius: 9999px;
-      font-size: 12px; font-weight: 500; color: rgba(255, 255, 255, 0.55); white-space: nowrap; transition: all .18s ease; cursor: pointer; }
+      font-size: 12px; font-weight: 500; color: rgba(255, 255, 255, 0.72); white-space: nowrap; transition: all .18s ease; cursor: pointer; }
     .seg-btn:hover { color: #fff; }
     .seg-btn-active { color: #fff; background-color: rgba(255, 255, 255, 0.10);
       box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18), 0 2px 10px -2px rgba(0, 0, 0, 0.7); }
-    .seg-count { font-size: 10px; font-weight: 600; color: rgba(255, 255, 255, 0.45); background: rgba(255, 255, 255, 0.07); padding: 1px 6px; border-radius: 9999px; }
+    .seg-count { font-size: 10px; font-weight: 600; color: rgba(255, 255, 255, 0.68); background: rgba(255, 255, 255, 0.07); padding: 1px 6px; border-radius: 9999px; }
     .seg-btn-active .seg-count { color: #c7d2fe; background: rgba(99, 102, 241, 0.30); }
 
     .field-pill { display: inline-flex; align-items: center; height: 36px; padding-left: .85rem; border-radius: 9999px;
       background-color: rgba(255, 255, 255, 0.04); border: 1px solid rgba(255, 255, 255, 0.12); box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.10); }
     .field-pill:focus-within { border-color: rgba(165, 180, 252, 0.6); box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.25); }
-    .field-pill-label { font-size: 10px; font-weight: 600; letter-spacing: .1em; text-transform: uppercase; color: rgba(255, 255, 255, 0.4); margin-right: .35rem; }
+    .field-pill-label { font-size: 10px; font-weight: 600; letter-spacing: .1em; text-transform: uppercase; color: rgba(255, 255, 255, 0.68); margin-right: .35rem; }
     .field-pill-select { height: 100%; max-width: 280px; padding: 0 2rem 0 .25rem; border-radius: 9999px; background-color: transparent;
       font-size: 12px; font-weight: 500; color: #fff; outline: none; cursor: pointer; -webkit-appearance: none; appearance: none;
       background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23a5b4fc' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E");
@@ -136,7 +135,7 @@
 
     .stat-cell { padding: .5rem .75rem; border-radius: 14px; background: rgba(255, 255, 255, 0.035); border: 1px solid rgba(255, 255, 255, 0.06);
       box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06); }
-    .stat-label { font-size: 9.5px; font-weight: 600; letter-spacing: .1em; text-transform: uppercase; color: rgba(255, 255, 255, 0.4); }
+    .stat-label { font-size: 9.5px; font-weight: 600; letter-spacing: .1em; text-transform: uppercase; color: rgba(255, 255, 255, 0.68); }
     .stat-value { font-size: 12.5px; font-weight: 600; color: #fff; margin-top: 1px; font-variant-numeric: tabular-nums; }
 
     .mini-chip { display: inline-flex; align-items: center; gap: .35rem; font-size: 10.5px; font-weight: 500; color: rgba(255, 255, 255, 0.7);
@@ -148,6 +147,7 @@
     .verdict > * { position: relative; }
     .verdict-ad { color: #fecdd3; background: linear-gradient(135deg, rgba(244, 63, 94, 0.22) 0%, rgba(244, 63, 94, 0.06) 100%); border-color: rgba(251, 113, 133, 0.35); }
     .verdict-hc { color: #a7f3d0; background: linear-gradient(135deg, rgba(16, 185, 129, 0.22) 0%, rgba(16, 185, 129, 0.06) 100%); border-color: rgba(52, 211, 153, 0.35); }
+    .verdict-uncertain { color: #fde68a; background: linear-gradient(135deg, rgba(245, 158, 11, 0.22) 0%, rgba(245, 158, 11, 0.06) 100%); border-color: rgba(251, 191, 36, 0.4); }
     .verdict-badge { flex-shrink: 0; font-size: 11px; font-weight: 700; letter-spacing: .06em; color: #fff; padding: 4px 10px; border-radius: 9999px;
       background-image: linear-gradient(180deg, rgba(255,255,255,0.30), rgba(255,255,255,0) 60%); box-shadow: 0 6px 16px -6px currentColor; }
 
@@ -156,7 +156,7 @@
 
     .metric-tile { padding: .8rem .9rem; border-radius: 16px; background: rgba(255, 255, 255, 0.04); border: 1px solid rgba(255, 255, 255, 0.07);
       box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.07); }
-    .metric-label { font-size: 10px; font-weight: 600; letter-spacing: .08em; text-transform: uppercase; color: rgba(255, 255, 255, 0.42); }
+    .metric-label { font-size: 10px; font-weight: 600; letter-spacing: .08em; text-transform: uppercase; color: rgba(255, 255, 255, 0.68); }
     .metric-value { font-size: 20px; font-weight: 600; letter-spacing: -0.02em; color: #fff; font-variant-numeric: tabular-nums; line-height: 1.1; }
     .status-pill { font-size: 10px; font-weight: 600; padding: 2px 8px; border-radius: 9999px; }
     .status-good { color: #6ee7b7; background: rgba(16, 185, 129, 0.15); }
@@ -169,21 +169,32 @@
     .modal-card { border-radius: 26px; background: linear-gradient(180deg, rgba(22, 25, 40, 0.96) 0%, rgba(10, 12, 22, 0.96) 100%);
       border: 1px solid rgba(255, 255, 255, 0.10); box-shadow: 0 40px 100px -30px rgba(0, 0, 0, 0.95), inset 0 1px 0 rgba(255, 255, 255, 0.10); color: #fff; }
     .close-btn { height: 32px; width: 32px; border-radius: 9999px; display: inline-flex; align-items: center; justify-content: center;
-      color: rgba(255, 255, 255, 0.65); background: rgba(255, 255, 255, 0.07); transition: all .15s ease; cursor: pointer; flex-shrink: 0; }
+      color: rgba(255, 255, 255, 0.78); background: rgba(255, 255, 255, 0.07); transition: all .15s ease; cursor: pointer; flex-shrink: 0; }
     .close-btn:hover { background: rgba(255, 255, 255, 0.14); color: #fff; }
 
     ::selection { background: rgba(99, 102, 241, 0.45); }
     * { scrollbar-width: thin; scrollbar-color: rgba(255, 255, 255, 0.18) transparent; }
 
     @media print {
-      .studio-bg, .no-print { display: none !important; }
-      .glass-card, .modal-card { box-shadow: none !important; border: 1px solid #e2e8f0 !important; background: #fff !important; color: #0f172a !important; }
+      /* The report prints on white paper, on its own */
+      .no-print { display: none !important; }
+      .studio { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+      body:has(.report-open), .report-open { background: #fff !important; }
+      .report-open > *:not(.report-modal) { display: none !important; }
+      .report-modal { position: static !important; display: block !important; padding: 0 !important; background: none !important; -webkit-backdrop-filter: none; backdrop-filter: none; overflow: visible !important; }
+      .report-modal .modal-card { max-width: none !important; border: 0 !important; box-shadow: none !important; background: #fff !important; }
+      .report-modal, .report-modal * { color: #0f172a !important; }
+      .report-sheet, .report-sheet * { background: transparent !important; border-color: #cbd5e1 !important; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { animation: none !important; transition: none !important; }
     }
   </style>
 </head>
 <body class="bg-black text-white font-sans overflow-x-hidden min-h-screen select-none">
 
   <!-- React Application Root Container -->
+  {% include "_page_intro.html" %}
   <div id="root"></div>
 
   <script>
@@ -195,6 +206,6 @@
     })();
   </script>
   <!-- React Diagnostic Studio Script -->
-  <script type="text/babel" data-presets="react" src="/static/diagnostic.jsx?v=20261211_run1"></script>
+  <script type="text/babel" data-presets="react" src="/static/diagnostic.jsx?v=20261228_5"></script>
 </body>
 </html>

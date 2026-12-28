@@ -9,6 +9,14 @@ venv/
 instance/
 feedback/
 
+# Your own engine, recordings and training output: may hold patient data (never publish)
+engine/*
+!engine/README.txt
+engine_ready/
+recordings/
+checkpoints/**/ENGINE-*/
+results/**/ENGINE-*/
+
 # X.dat is rebuilt from X.dat.part1-3 by prepare_data.py
 dataset/L200/APAVA/X.dat
 dataset/L200/APAVA/X.dat.tmp

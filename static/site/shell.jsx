@@ -56,6 +56,7 @@ const NAV_ITEMS = [
   { id: 'home', label: 'Home', href: '/' },
   { id: 'workflow', label: 'Workflow', href: '/workflow' },
   { id: 'architecture', label: 'Architecture', href: '/architecture' },
+  { id: 'engine', label: 'AI Engine', href: '/engine' },
   { id: 'studio', label: 'Launch Studio', studio: true },
   { id: 'contact', label: 'Feedback & Contact', href: '/contact' },
 ];
@@ -64,7 +65,8 @@ const BACKGROUND_VIDEO = "https://d8j0ntlcm91z4.cloudfront.net/user_38xzZboKViGW
 
 function SiteBackground() {
   return (
-    <div className="fixed inset-0 w-full h-full -z-10 overflow-hidden pointer-events-none">
+    // The video comes from the internet; offline, the same colours show as a still glow
+    <div className="fixed inset-0 w-full h-full -z-10 overflow-hidden pointer-events-none" style={{ background: "radial-gradient(ellipse 20% 24% at 54% 30%, rgba(190, 24, 48, 0.55) 0%, transparent 75%), radial-gradient(ellipse 42% 62% at 56% 52%, rgba(24, 40, 150, 0.6) 0%, transparent 78%), #04050c" }}>
       <video
         autoPlay
         loop
@@ -90,7 +92,7 @@ function SiteLogo() {
       <svg className="w-8 h-8 md:w-9 md:h-9" viewBox="0 0 256 256" fill="white">
         <path d="M 128 128 C 198.692 128 256 185.308 256 256 L 151.883 256 C 149.812 220.307 120.213 192 84 192 C 47.787 192 18.188 220.307 16.117 256 L 0 256 C 0 185.308 57.308 128 128 128 Z M 104.117 0 C 106.188 35.694 135.787 64 172 64 C 208.213 64 237.812 35.694 239.883 0 L 256 0 C 256 70.692 198.692 128 128 128 C 57.308 128 0 70.692 0 0 Z" />
       </svg>
-      <span className="text-white font-medium text-lg md:text-xl tracking-tight">alzheimer dectection</span>
+      <span className="text-white font-medium text-lg md:text-xl tracking-tight">alzheimer detection</span>
     </a>
   );
 }
@@ -122,7 +124,7 @@ function NavLink({ item, active, mobile, onNavigate }) {
   return (
     <a
       href={item.href}
-      className={`text-sm font-medium transition-colors whitespace-nowrap ${isActive ? 'text-white' : 'text-white/60 hover:text-white'}`}
+      className={`text-sm font-medium transition-colors whitespace-nowrap ${isActive ? 'text-white' : 'text-white/75 hover:text-white'}`}
       aria-current={isActive ? 'page' : undefined}
     >
       {item.label}
@@ -132,7 +134,7 @@ function NavLink({ item, active, mobile, onNavigate }) {
 }
 
 // --- Account menu on the profile icon: log in as doctor / patient / developer ---
-const ROLE_LABELS = { doctor: 'Doctor', patient: 'Patient', developer: 'Developer' };
+const ROLE_LABELS = { doctor: 'Doctor', patient: 'Patient', researcher: 'User', developer: 'Developer' };
 
 function useAccount() {
   const [account, setAccount] = useState({ loading: true, role: null, user: null });
@@ -146,7 +148,13 @@ function useAccount() {
 }
 
 const logOut = async () => {
-  await fetch('/api/auth/logout', { method: 'POST' });
+  try {
+    const res = await fetch('/api/auth/logout', { method: 'POST' });
+    if (!res.ok) throw new Error();
+  } catch (e) {
+    window.alert('Could not log out: the server did not answer. Please try again.');
+    return;
+  }
   window.location.href = '/';
 };
 
@@ -184,6 +192,15 @@ function AccountMenu({ account }) {
                 <Layers className="h-4 w-4 text-cyan-300 mt-0.5" />
                 <div><div className="text-sm text-white">Open my dashboard</div></div>
               </a>
+              {account.role !== 'patient' && (
+                <a href="/account" className={item}>
+                  <CircleUserRound className="h-4 w-4 text-cyan-300 mt-0.5" />
+                  <div>
+                    <div className="text-sm text-white">Password & account</div>
+                    <div className="text-xs text-white/70">Change password, get a recovery code</div>
+                  </div>
+                </a>
+              )}
               <button onClick={logOut} className={item}>
                 <CloseIcon className="h-4 w-4 text-rose-300 mt-0.5" />
                 <div><div className="text-sm text-white">Log out</div></div>
@@ -195,14 +212,14 @@ function AccountMenu({ account }) {
                 <Activity className="h-4 w-4 text-cyan-300 mt-0.5" />
                 <div>
                   <div className="text-sm text-white">Doctor login</div>
-                  <div className="text-xs text-white/50">Analyze patient EEGs, write reports</div>
+                  <div className="text-xs text-white/70">Analyze patient EEGs, write reports</div>
                 </div>
               </a>
               <a href="/login?role=patient" className={item}>
                 <CircleUserRound className="h-4 w-4 text-emerald-300 mt-0.5" />
                 <div>
                   <div className="text-sm text-white">Patient login</div>
-                  <div className="text-xs text-white/50">See your report and message your doctor</div>
+                  <div className="text-xs text-white/70">See your report and message your doctor</div>
                 </div>
               </a>
               <div className="border-t border-white/10 my-1" />
@@ -210,7 +227,7 @@ function AccountMenu({ account }) {
                 <Layers className="h-4 w-4 text-purple-300 mt-0.5" />
                 <div>
                   <div className="text-sm text-white/80">Developer login</div>
-                  <div className="text-xs text-white/45">Doctor suggestions and shared data</div>
+                  <div className="text-xs text-white/65">Doctor suggestions and shared data</div>
                 </div>
               </a>
             </>
@@ -229,18 +246,19 @@ function SiteHeader({ active }) {
       <header className="fixed top-0 left-0 right-0 z-50 flex justify-between items-center px-5 py-4 sm:px-8 sm:py-5 md:px-12 lg:px-20 backdrop-blur-md bg-black/30 border-b border-white/5">
         <SiteLogo />
 
-        <nav className="hidden lg:flex liquid-glass rounded-full px-8 py-3 items-center gap-7">
+        <nav className="hidden xl:flex liquid-glass rounded-full px-8 py-3 items-center gap-7">
           {NAV_ITEMS.map((item) => <NavLink key={item.id} item={item} active={active} />)}
         </nav>
 
-        <div className="hidden lg:block">
+        <div className="hidden xl:block">
           <AccountMenu account={account} />
         </div>
 
         <button
           onClick={() => setMenuOpen(!menuOpen)}
-          className="flex lg:hidden liquid-glass h-10 w-10 rounded-full z-50 items-center justify-center relative cursor-pointer"
+          className="flex xl:hidden liquid-glass h-10 w-10 rounded-full z-50 items-center justify-center relative cursor-pointer"
           aria-label="Toggle Navigation Menu"
+          aria-expanded={menuOpen}
         >
           <div className={`absolute transition-all duration-300 ${menuOpen ? 'rotate-90 scale-0 opacity-0' : 'rotate-0 scale-100 opacity-100'}`}>
             <MenuIcon className="h-5 w-5 text-white/90" />
@@ -253,8 +271,8 @@ function SiteHeader({ active }) {
 
       {/* Mobile menu overlay */}
       <div
-        className={`fixed inset-0 z-40 lg:hidden bg-black/90 backdrop-blur-xl transition-opacity duration-500 flex flex-col items-center justify-center ${
-          menuOpen ? 'opacity-100 pointer-events-auto' : 'opacity-0 pointer-events-none'
+        className={`fixed inset-0 z-40 xl:hidden bg-black/90 backdrop-blur-xl transition-opacity duration-500 flex flex-col items-center justify-center ${
+          menuOpen ? 'opacity-100 pointer-events-auto' : 'opacity-0 pointer-events-none invisible'
         }`}
       >
         <div className={`flex flex-col items-center gap-8 transform transition-transform duration-500 ${menuOpen ? 'translate-y-0' : '-translate-y-8'}`}>
@@ -265,13 +283,14 @@ function SiteHeader({ active }) {
           {account.role ? (
             <>
               <a href="/dashboard" className="text-xl font-medium text-white hover:text-cyan-400">My dashboard</a>
-              <button onClick={logOut} className="text-base text-white/60 hover:text-white">Log out</button>
+              {account.role !== 'patient' && <a href="/account" className="text-base text-white/80 hover:text-white">Password & account</a>}
+              <button onClick={logOut} className="text-base text-white/75 hover:text-white">Log out</button>
             </>
           ) : (
             <>
               <a href="/login?role=doctor" className="text-xl font-medium text-white hover:text-cyan-400">Doctor login</a>
               <a href="/login?role=patient" className="text-xl font-medium text-white hover:text-cyan-400">Patient login</a>
-              <a href="/login?role=developer" className="text-base text-white/60 hover:text-white">Developer login</a>
+              <a href="/login?role=developer" className="text-base text-white/75 hover:text-white">Developer login</a>
             </>
           )}
         </div>
@@ -286,9 +305,13 @@ function SiteFooter() {
       <div className="max-w-7xl mx-auto px-5 sm:px-8 md:px-12 lg:px-20 py-10 flex flex-col md:flex-row gap-8 md:items-center md:justify-between">
         <div>
           <SiteLogo />
-          <p className="mt-3 text-xs text-white/50 max-w-md leading-relaxed">
+          <p className="mt-3 text-xs text-white/70 max-w-md leading-relaxed">
             EEG-based Alzheimer's disease screening with the LEADv2 deep learning model.
             A research and education project, not a medical device: results must not be used for diagnosis.
+          </p>
+          <p className="mt-2 text-xs text-white/70 max-w-md leading-relaxed">
+            Developed by Kumar Kartik. Model and training code from{' '}
+            <a href="https://github.com/DL4mHealth/LEAD" target="_blank" rel="noreferrer" className="text-cyan-300 hover:text-cyan-200 underline underline-offset-2">DL4mHealth/LEAD</a>.
           </p>
         </div>
         <div className="flex flex-wrap gap-x-6 gap-y-3 text-sm">
@@ -297,7 +320,7 @@ function SiteFooter() {
               {item.label} <ExternalLink className="h-3 w-3" />
             </button>
           ) : (
-            <a key={item.id} href={item.href} className="text-white/60 hover:text-white">{item.label}</a>
+            <a key={item.id} href={item.href} className="text-white/75 hover:text-white">{item.label}</a>
           ))}
         </div>
       </div>
@@ -334,7 +357,7 @@ function PageHero({ badge, badgeIcon, title, subtitle, accent = 'cyan' }) {
           <span>{badge}</span>
         </div>
         <h1 className="text-4xl sm:text-5xl md:text-6xl font-normal leading-[1.05] tracking-[-0.04em] text-white max-w-4xl">{title}</h1>
-        {subtitle && <p className="mt-5 text-sm sm:text-base md:text-lg font-light text-white/70 max-w-3xl leading-relaxed">{subtitle}</p>}
+        {subtitle && <p className="mt-5 text-sm sm:text-base md:text-lg font-light text-white/80 max-w-3xl leading-relaxed">{subtitle}</p>}
       </div>
     </section>
   );
@@ -347,7 +370,7 @@ function Section({ id, eyebrow, title, intro, children, className = '' }) {
       <div className="max-w-7xl mx-auto">
         {eyebrow && <div className="text-xs font-semibold uppercase tracking-widest text-cyan-400/80 mb-3">{eyebrow}</div>}
         {title && <h2 className="text-2xl sm:text-3xl md:text-4xl font-semibold tracking-tight text-white max-w-4xl">{title}</h2>}
-        {intro && <p className="mt-3 text-sm sm:text-base text-white/65 max-w-3xl leading-relaxed">{intro}</p>}
+        {intro && <p className="mt-3 text-sm sm:text-base text-white/75 max-w-3xl leading-relaxed">{intro}</p>}
         <div className={title || intro ? 'mt-8' : ''}>{children}</div>
       </div>
     </section>
@@ -366,7 +389,7 @@ function StudioBanner() {
     <Section>
       <div className="liquid-glass rounded-3xl p-8 sm:p-10 border border-cyan-400/30 text-center flex flex-col items-center shadow-[0_0_50px_rgba(0,240,255,0.15)] bg-black/40">
         <h3 className="text-2xl sm:text-3xl md:text-4xl font-semibold text-white max-w-2xl">Try it on real EEG recordings</h3>
-        <p className="mt-3 text-sm md:text-base text-white/70 max-w-xl">
+        <p className="mt-3 text-sm md:text-base text-white/80 max-w-xl">
           The Diagnostic Studio shows 16-channel waveforms, a 10-20 scalp map, spectral biomarkers and the model's prediction. You can also upload your own recordings.
         </p>
         <button

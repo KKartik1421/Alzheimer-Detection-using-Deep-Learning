@@ -9,7 +9,7 @@ echo "=============================================================="
 
 PY=""
 for candidate in python3.12 python3.11 python3.10 python3; do
-  if command -v "$candidate" >/dev/null 2>&1; then PY="$candidate"; break; fi
+  if "$candidate" -c 'import sys; sys.exit(not ((3,10) <= sys.version_info[:2] <= (3,12)))' >/dev/null 2>&1; then PY="$candidate"; break; fi
 done
 if [ -z "$PY" ]; then
   echo "[ERROR] Python 3.10-3.12 was not found. Install it from https://www.python.org/downloads/ and run ./install.sh again."

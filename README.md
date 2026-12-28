@@ -4,6 +4,7 @@
 
 **Screening scalp EEG for signs of Alzheimer's disease with a transformer model, inside a complete web platform for doctors, patients and researchers.**
 
+![Version](https://img.shields.io/badge/Version-2.0-10b981)
 ![Python](https://img.shields.io/badge/Python-3.10–3.12-3776AB?logo=python&logoColor=white)
 ![PyTorch](https://img.shields.io/badge/PyTorch-LEADv2-EE4C2C?logo=pytorch&logoColor=white)
 ![Flask](https://img.shields.io/badge/Flask-backend-000000?logo=flask&logoColor=white)
@@ -27,8 +28,10 @@
 ## 📌 Table of contents
 
 - [What this project does](#-what-this-project-does)
+- [What's new in version 2](#-whats-new-in-version-2)
 - [Screenshots](#-screenshots)
 - [Quick start](#-quick-start)
+- [Use your own data: the AI engine](#-use-your-own-data-the-ai-engine)
 - [How it works](#-how-it-works)
 - [The model and its results](#-the-model-and-its-results)
 - [Tech stack](#-tech-stack)
@@ -54,10 +57,56 @@ This project:
    the **probability of Alzheimer's** vs **healthy**.
 4. **Shows everything in a web app**: a live EEG viewer (the *Launch Studio*), simple brain-wave measures
    such as the theta/alpha ratio, and portals for **doctors, patients, users and developers**.
+5. **Lets you change the AI engine**: train the model on your own recordings, put the result in a folder, and the
+   app switches to it by itself.
 
 New to EEG or machine learning? Start with
 [**Understanding the Project for Dummies**](docs/Understanding_the_Project_for_Dummies.pdf). It explains every
 idea with everyday examples, no background needed.
+
+---
+
+## ✨ What's new in version 2
+
+**The short version:** you can now put in your own trained AI without changing the app, the results are more honest,
+many bugs are fixed, and the app works without internet.
+
+### 🚗 A changeable AI engine
+Think of the app as a car. The AI model and its data are the **engine**; now you can change it and keep the rest of the car.
+
+- Put five files in the `engine/` folder. The app checks them, switches by itself and refreshes its pages. No restart.
+- A broken, missing or half-copied file never stops the app: it says what to fix and keeps the built-in engine running.
+- `train_engine.py` cleans raw recordings, trains the model, tests it and packs the result, in one command.
+- The new **AI Engine** page teaches every step, for your own computer, Google Colab, Kaggle or any other platform.
+- Every new report says which engine made it.
+
+### 🩺 More honest results
+- Results between 45 % and 55 % are now shown as **Uncertain** instead of picking a side.
+- If the AI fails, or a recording is blank, the app says so. Before, it could still show a result.
+- The **dominant frequency** was wrong for many recordings and is now measured in the clinical 4–13 Hz range.
+- Clicking quickly between people can no longer mix up their results.
+
+### 👩‍⚕️ Doctor and patient pages
+- **AI results over time:** a chart of all reports of one patient, with a table view.
+- Doctors can **edit patient details**.
+- Unsaved report text survives switching tabs, being logged out and an engine change.
+- Messages count as read only when the doctor opens them.
+- A short connection problem shows a "Try again" button instead of an empty page.
+
+### 🔐 Accounts and privacy
+- **Change password**, and **Forgot password** with a one-time recovery code.
+- Login pauses after several wrong passwords. Logging out or making a new access code really ends the old login.
+- Patient names and IDs are hidden in the text developers see.
+
+### 🎨 Design
+- An opening animation on every page, brighter and easier-to-read text, and pages and prescriptions that fit on phones.
+- The spelling mistake in the site name is corrected, and old accuracy numbers on the website are updated.
+
+### ⚙️ Installation
+- **Works without internet** after the installation: all libraries and fonts are included.
+- The installer picks a Python version that works (3.10–3.12) instead of failing on a newer one.
+
+The built-in model and its probabilities are **the same as in version 1**; only the app around it changed.
 
 ---
 
@@ -68,6 +117,10 @@ idea with everyday examples, no background needed.
 | <img src="docs/screenshots/launch_studio.jpg" width="440"> | <img src="docs/screenshots/doctor_dashboard.jpg" width="440"> |
 | **Patient portal** | **Developer console** |
 | <img src="docs/screenshots/patient_portal.jpg" width="440"> | <img src="docs/screenshots/developer_console.jpg" width="440"> |
+| **AI Engine: the step-by-step training guide** | **Workflow: how a recording becomes a result** |
+| <img src="docs/screenshots/ai_engine.jpg" width="440"> | <img src="docs/screenshots/workflow.jpg" width="440"> |
+
+*All people in the screenshots are invented. Their reports use the sample recordings in this repository.*
 
 ---
 
@@ -92,6 +145,32 @@ To stop the app, press **Ctrl + C** in the terminal window.
 
 👉 Full step-by-step instructions, accounts and troubleshooting:
 [**How to Install and Run**](docs/HOW_TO_INSTALL_AND_RUN.md).
+
+---
+
+## 🚗 Use your own data: the AI engine
+
+You can train the AI on your own recordings. No programming and no manual cleaning is needed.
+
+| Step | What you do | What happens by itself |
+|---|---|---|
+| **1. Sort** | Put the raw EEG files in `recordings/alzheimers/` and `recordings/healthy/`, one file per person, at least 5 people in each | The **AI Engine** page counts the people and tells you if some are missing |
+| **2. Train** | Run one command (below), or train online with the page's Colab and Kaggle steps | Filters the noise, cuts one-second clips, trains the model, tests it on people it never saw and packs five files in `engine_ready/my-engine/` |
+| **3. Put in** | Copy the five files into `engine/` | The app checks them, switches to the new engine and refreshes its pages |
+
+```cmd
+.venv\Scripts\python.exe train_engine.py --recordings recordings --name "My engine"
+```
+
+To go back to the built-in engine, move the files out of `engine/`. The app never publishes these folders:
+`recordings/`, `engine_ready/` and your files in `engine/` are ignored by git.
+
+> [!WARNING]
+> An engine is only as good as its data. Five people per group is enough to try it out, **not** to trust it.
+> If you train online, remove patient names first and only upload recordings you are allowed to share.
+> The training was tested on a normal computer; the Colab and Kaggle steps have not yet been run on those websites.
+
+👉 Details and file formats: [**Use your own AI engine**](docs/HOW_TO_INSTALL_AND_RUN.md#optional-use-your-own-ai-engine-new-data-and-model).
 
 ---
 
@@ -134,14 +213,17 @@ one-second clips.
 |---|---|
 | Accuracy on single 1-second clips | **69.5 %** |
 | AUROC on single clips (0.5 = guessing, 1.0 = perfect) | **0.74** |
-| Per-person result (averaging all clips) | **4 of 4 people correct** |
+| Per-person result (averaging 25 clips, as the app does) | **2 of 4 clearly correct, 2 too close to 50 % to call, none clearly wrong** |
+
+When a result falls between 45 % and 55 %, the app says **Uncertain** instead of naming a group. Over all 23
+people (including the ones it was trained on), 5 are uncertain, 17 are correct and 1 is wrong.
 
 The test set has only 4 people, so these numbers come with wide uncertainty. Treat the model as a research
 prototype.
 
 > [!NOTE]
-> The project report in `docs/` was written with an earlier version of the model (62 % clip accuracy,
-> AUROC 0.71). That version was trained on unfiltered, unbalanced data. The numbers above are for the
+> The project report and the beginner's guide in `docs/` describe **version 1** of the app and an earlier model
+> (62 % clip accuracy, AUROC 0.71), which was trained on unfiltered, unbalanced data. The numbers above are for the
 > improved model included in this repository.
 
 ---
@@ -150,7 +232,7 @@ prototype.
 
 | Part | Technology |
 |---|---|
-| **Frontend** | React 18 (in the browser, via Babel), Tailwind CSS, HTML canvas for the EEG viewer |
+| **Frontend** | React 18 (in the browser, via Babel), Tailwind CSS, HTML canvas for the EEG viewer. All libraries and fonts are in `static/vendor/`, so the app runs without internet |
 | **Backend** | Python, Flask (REST API and web server) |
 | **Database** | SQLite (`instance/portal.db`), passwords stored as secure hashes |
 | **Deep learning** | PyTorch, LEADv2 transformer |
@@ -167,16 +249,20 @@ prototype.
 | `eeg_import.py` | ⭐ Converts hospital EEG files into the clean 16-channel format |
 | `models/LEADv2.py`, `layers/` | ⭐ The AI model and its building blocks |
 | `checkpoints/` | ⭐ The trained model weights the app uses |
+| `engine/` | Put your own trained model and data here; the app switches to it by itself ([how](docs/HOW_TO_INSTALL_AND_RUN.md#optional-use-your-own-ai-engine-new-data-and-model)) |
+| `engine_loader.py`, `train_engine.py` | Checks and loads the engine / trains a new one on your own recordings |
 | `templates/`, `static/` | ⭐ Frontend: every web page and the Launch Studio |
 | `dataset/L200/APAVA/` | The cleaned APAVA training data (`X.dat` is stored in 3 parts, see below) |
 | `run.py`, `exp/`, `data_provider/`, `utils/` | Training code: data loading, training loop, scores |
 | `train_apava.bat` / `.ps1` | Retrain the model with one command |
+| `reset_password.py` | Sets a new password for an account that lost both its password and its recovery code |
 | `prepare_data.py` | Joins `X.dat.part1–3` back into `X.dat` (runs automatically) |
 | `data_preprocessing/APAVA/` | How the raw APAVA data was prepared and cleaned |
 | `sample_custom_datasets/` | Sample recordings to try, including two hospital-style EDF files |
 | `results/` | Training and test scores of the included model |
 | `tools/` | Script that rebuilds the sample recordings |
 | `scripts/` | Experiment scripts from the original LEAD research project |
+| `recordings/` | Created on first start: your own raw recordings to train on (never published) |
 | `docs/` | Report, beginner's guide, install guide, requirements spec and screenshots |
 | `install.*`, `run_demo.*` | One-click install and start scripts (Windows, PowerShell, macOS/Linux) |
 
@@ -239,7 +325,8 @@ Department of Information Technology, North-Eastern Hill University (NEHU), unde
 
 **Built on:** the [LEAD](https://github.com/DL4mHealth/LEAD) model and code by its original authors, and the
 APAVA EEG dataset by its original authors. All credit for the model architecture and the dataset goes to them.
-This project adds the data cleaning, class balancing, the EEG file importer and the complete web platform.
+This project adds the data cleaning, class balancing, the EEG file importer, the changeable AI engine and the
+complete web platform.
 
 **License:** [CC BY-NC-SA 4.0](LICENSE), the same license as the original LEAD code: free to use, share and
 adapt **for non-commercial purposes**, with credit, under the same license.
